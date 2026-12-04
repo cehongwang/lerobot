@@ -21,7 +21,9 @@ so pi0.5's language model is one part instead of six. Run it on the board that w
     python examples/export/to_executorch_tensorrt_one_program.py \\
         --policy.path=lerobot/pi05_base --task="pick up the red block"
 
-Then run the folder it writes with `lerobot-rollout --policy.path=<folder>`.
+Then run the folder it writes with `lerobot-rollout --policy.path=<folder>`. It compiles inside Torch-TensorRT's
+`low_memory` block, whose `map_weights` comes with https://github.com/pytorch/TensorRT/pull/5005 and is not in a
+release yet.
 
 A process keeps some of the memory of what it ran until it exits, so the export runs in three: one runs the
 recipe in PyTorch and saves each part's program, weights and example inputs; one compiles them, reading the
@@ -43,7 +45,7 @@ from common import TENSORRT_OPTIONS, Part, free_memory, make_output_dir, parse_a
 from to_executorch_tensorrt import backend_config
 from torch.export.passes import move_to_device_pass
 from torch_tensorrt._compile import _with_tensorrt_alignment
-from torch_tensorrt.dynamo import CompilationSettings
+from torch_tensorrt.dynamo import CompilationSettings, low_memory
 from torch_tensorrt.dynamo._exporter import export as export_graph
 from torch_tensorrt.dynamo.lowering import (
     filter_decomposition_table,
@@ -52,7 +54,7 @@ from torch_tensorrt.dynamo.lowering import (
     remove_alias_from_exported_program,
 )
 from torch_tensorrt.dynamo.runtime._offloaded_engines import offload_engines_to_disk
-from torch_tensorrt.dynamo.tools import map_weights, save_weights_for_mapping
+from torch_tensorrt.dynamo.tools import save_weights_for_mapping
 from torch_tensorrt.executorch import export as export_methods, partitioner
 
 from lerobot.inference.export.engine import EXPORT_INFO
@@ -109,7 +111,9 @@ def save_part(part: Part, folder: Path) -> None:
     torch.save(([x.detach().cpu() for x in part.inputs], part.tensorrt_options), folder / f"{part.name}.pt")
 
 
-def load_part(folder: Path, name: str) -> tuple[torch.export.ExportedProgram, list[torch.Tensor], dict]:
+def load_part(
+    folder: Path, name: str, low_mem: low_memory
+) -> tuple[torch.export.ExportedProgram, list[torch.Tensor], dict]:
     """The saved program with its weights mapped from disk, its example inputs on the GPU, and its options."""
     program = torch.export.load(folder / f"{name}.pt2")
     module = program.module()
@@ -127,7 +131,9 @@ def load_part(folder: Path, name: str) -> tuple[torch.export.ExportedProgram, li
                             torch.nn.Parameter(empty, tensor.requires_grad) if is_parameter else empty
                         )
                     table[key] = fresh[id(tensor)]
-    map_weights(module, folder / f"{name}.safetensors")
+    # low_memory maps a copy it writes to its own cache, so the saved file can go once it is read.
+    low_mem.map_weights(module, folder / f"{name}.safetensors")
+    (folder / f"{name}.safetensors").unlink()
     for key, tensor in program.state_dict.items():
         is_parameter = isinstance(tensor, torch.nn.Parameter)
         program.state_dict[key] = module.get_parameter(key) if is_parameter else module.get_buffer(key)
@@ -168,16 +174,14 @@ def compile_program(args: argparse.Namespace) -> None:
     with offload_engines_to_disk():
         for name in names:
             print(f"Compiling {name}", flush=True)
-            program, inputs, options = load_part(parts, name)
-            compiled = torch_tensorrt.dynamo.compile(
-                program,
-                arg_inputs=inputs,
-                **{**TENSORRT_OPTIONS, **options},
-                enable_resource_partitioning=True,
-                max_partition_size=args.max_partition_size_mib << 20,
-                release_weights_after_build=True,
-            )
-            del program
+            with low_memory(
+                max_partition_size=args.max_partition_size_mib << 20, release_weights_after_build=True
+            ) as low_mem:
+                program, inputs, options = load_part(parts, name, low_mem)
+                compiled = torch_tensorrt.dynamo.compile(
+                    program, arg_inputs=inputs, **{**TENSORRT_OPTIONS, **options, **low_mem.compile_settings}
+                )
+                del program
             methods[name] = export_graph(compiled, use_legacy_exporter=True, share_tensors=True)
             del compiled
             free_memory()
@@ -199,6 +203,11 @@ def main() -> None:
     )
     own.add_argument("--stage", choices=("prepare", "compile"), help=argparse.SUPPRESS)
     args, recipe = parse_args(__doc__, "executorch_tensorrt", (own,))
+    if not hasattr(low_memory, "map_weights"):
+        raise SystemExit(
+            f"Torch-TensorRT {torch_tensorrt.__version__} has no low_memory().map_weights, which this export "
+            "needs; install a build with https://github.com/pytorch/TensorRT/pull/5005."
+        )
     if args.stage == "prepare":
         prepare(args, recipe)
     elif args.stage == "compile":

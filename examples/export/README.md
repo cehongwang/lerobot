@@ -57,7 +57,7 @@ A few checkpoints cannot be exported: ACT with temporal ensembling, and pi0.5 wi
 
 To run an ONNX-TensorRT export on another board, copy the folder there and rebuild its engines with `python examples/export/build_engine.py <folder>`.
 
-`to_executorch_tensorrt_one_program.py` writes the same kind of folder with one `.pte` file instead of one per part: each part is a method of that program, and Torch-TensorRT splits it into engines of at most `--max_partition_size_mib` of weights (640 by default), so pi0.5's language model needs no split by hand. It takes the same arguments as `to_executorch_tensorrt.py`. On a Jetson AGX Thor, exporting pi0.5 took 349 s with a peak of 7.8 GiB, against 390 s and 8.2 GiB with `to_executorch_tensorrt.py`, and the folder ran a chunk in 102.4 ms, against 97.1 ms. On a Jetson Orin Nano 8 GB it took 1,464 s with a peak of 7.2 GiB, against 2,307 s and 7.4 GiB, and ran a chunk in 894.2 ms, against 873.8 ms.
+`to_executorch_tensorrt_one_program.py` writes the same kind of folder with one `.pte` file instead of one per part: each part is a method of that program, and Torch-TensorRT splits it into engines of at most `--max_partition_size_mib` of weights (640 by default), so pi0.5's language model needs no split by hand. It takes the same arguments as `to_executorch_tensorrt.py`, and compiles inside Torch-TensorRT's `low_memory` block, which needs a Torch-TensorRT with [pytorch/TensorRT#5005](https://github.com/pytorch/TensorRT/pull/5005), not yet in a release. On a Jetson AGX Thor, exporting pi0.5 took 350 s with a peak of 7.7 GiB, against 390 s and 8.2 GiB with `to_executorch_tensorrt.py`, and the folder ran a chunk in 103.4 ms, against 97.1 ms.
 
 ## Run
 
