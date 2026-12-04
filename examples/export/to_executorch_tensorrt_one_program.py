@@ -1,0 +1,223 @@
+# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Export a trained policy as one ExecuTorch program that runs on TensorRT, with no PyTorch at run time.
+
+Like to_executorch_tensorrt.py, but the folder holds one `.pte` file with a method for each part of the
+chain, and Torch-TensorRT splits each part into engines of at most --max_partition_size_mib of weights,
+so pi0.5's language model is one part instead of six. Run it on the board that will run the policy:
+
+    python examples/export/to_executorch_tensorrt_one_program.py \\
+        --policy.path=lerobot/pi05_base --task="pick up the red block"
+
+Then run the folder it writes with `lerobot-rollout --policy.path=<folder>`.
+
+A process keeps some of the memory of what it ran until it exits, so the export runs in three: one runs the
+recipe in PyTorch and saves each part's program, weights and example inputs; one compiles them, reading the
+weights from disk, into the `.pte`; the first then checks the folder with only the compiled program in memory.
+"""
+
+import argparse
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+import torch
+import torch_tensorrt
+from build_engine import check_folder
+from common import TENSORRT_OPTIONS, Part, free_memory, make_output_dir, parse_args
+from to_executorch_tensorrt import backend_config
+from torch.export.passes import move_to_device_pass
+from torch_tensorrt._compile import _with_tensorrt_alignment
+from torch_tensorrt.dynamo import CompilationSettings
+from torch_tensorrt.dynamo._exporter import export as export_graph
+from torch_tensorrt.dynamo.lowering import (
+    filter_decomposition_table,
+    get_decompositions,
+    pre_export_lowering,
+    remove_alias_from_exported_program,
+)
+from torch_tensorrt.dynamo.runtime._offloaded_engines import offload_engines_to_disk
+from torch_tensorrt.dynamo.tools import map_weights, save_weights_for_mapping
+from torch_tensorrt.executorch import export as export_methods, partitioner
+
+from lerobot.inference.export.engine import EXPORT_INFO
+
+PROGRAM = "policy.pte"
+# What the first process saves for the second, deleted once the program is written.
+PARTS = "parts"
+
+
+class OneEnginePerDelegate(partitioner.CapabilityBasedPartitioner):
+    """The TensorRT backend runs one engine per delegate, so independent engines are not grouped together."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs, skip_horizontal_fusion=True)
+
+
+def lowered_program(part: Part) -> torch.export.ExportedProgram:
+    """The part's program as torch_tensorrt.dynamo.compile lowers it, here on the GPU, where the recipe's
+    CUDA autocast regions become explicit casts, so the program computes the same anywhere."""
+    settings = CompilationSettings(**{**TENSORRT_OPTIONS, **part.tensorrt_options})
+    with torch.no_grad():
+        program = torch.export.export(part.module, part.inputs)
+    program = pre_export_lowering(program, settings)
+    table = get_decompositions(
+        settings.enable_experimental_decompositions,
+        settings.decompose_attention,
+        settings.use_distributed_mode_trace,
+        use_fp32_acc=settings.use_fp32_acc,
+    )
+    program = program.run_decompositions(filter_decomposition_table(table, program.graph_module))
+    return remove_alias_from_exported_program(program)
+
+
+def replace_weights(program: torch.export.ExportedProgram, device: str) -> None:
+    """Swap the program's weights for empty tensors of the same shapes and dtypes on `device`."""
+    for name, tensor in program.state_dict.items():
+        empty = torch.empty(tensor.shape, dtype=tensor.dtype, device=device)
+        program.state_dict[name] = (
+            torch.nn.Parameter(empty, tensor.requires_grad)
+            if isinstance(tensor, torch.nn.Parameter)
+            else empty
+        )
+
+
+def save_part(part: Part, folder: Path) -> None:
+    """Save the part's weights as a file the compile maps from disk, and its program without them."""
+    program = lowered_program(part)
+    save_weights_for_mapping(program.module(), folder / f"{part.name}.safetensors")
+    # Empty CPU tensors take no memory until written, so moving the program to the CPU copies no weights.
+    replace_weights(program, "cpu")
+    program = move_to_device_pass(program, "cpu")
+    replace_weights(program, "meta")
+    torch.export.save(program, folder / f"{part.name}.pt2")
+    torch.save(([x.detach().cpu() for x in part.inputs], part.tensorrt_options), folder / f"{part.name}.pt")
+
+
+def load_part(folder: Path, name: str) -> tuple[torch.export.ExportedProgram, list[torch.Tensor], dict]:
+    """The saved program with its weights mapped from disk, its example inputs on the GPU, and its options."""
+    program = torch.export.load(folder / f"{name}.pt2")
+    module = program.module()
+    # torch.export.load gives every meta tensor one storage, by which map_weights would tie them all together;
+    # a tensor under several names stays one tensor.
+    fresh = {}
+    for owner in module.modules():
+        for table in (owner._parameters, owner._buffers):
+            for key, tensor in table.items():
+                if tensor is not None and tensor.is_meta:
+                    if id(tensor) not in fresh:
+                        empty = torch.empty(tensor.shape, dtype=tensor.dtype, device="meta")
+                        is_parameter = isinstance(tensor, torch.nn.Parameter)
+                        fresh[id(tensor)] = (
+                            torch.nn.Parameter(empty, tensor.requires_grad) if is_parameter else empty
+                        )
+                    table[key] = fresh[id(tensor)]
+    map_weights(module, folder / f"{name}.safetensors")
+    for key, tensor in program.state_dict.items():
+        is_parameter = isinstance(tensor, torch.nn.Parameter)
+        program.state_dict[key] = module.get_parameter(key) if is_parameter else module.get_buffer(key)
+    if unmapped := [key for key, tensor in program.state_dict.items() if tensor.is_meta]:
+        raise SystemExit(f"{name}: weights missing from {name}.safetensors: {unmapped[:5]}")
+    inputs, options = torch.load(folder / f"{name}.pt")
+    return program, [x.cuda() for x in inputs], options
+
+
+def prepare(args: argparse.Namespace, recipe) -> None:
+    """Run the recipe's parts in PyTorch, one in memory at a time, saving each, and write the folder."""
+    if recipe.__name__ == "pi05":
+        # Torch-TensorRT splits the language model itself, so the recipe's groups of layers are not needed.
+        recipe.LANGUAGE_LAYERS_PER_PROGRAM = sys.maxsize
+    parts = args.output_dir / PARTS
+    parts.mkdir()
+    exporter = recipe.Exporter(args)
+    programs = {}
+    for part in exporter.parts():
+        programs[part.name] = {
+            "file": PROGRAM,
+            "method": part.name,
+            "inputs": part.input_names,
+            "outputs": part.output_names,
+        }
+        print(f"Saving {part.name}", flush=True)
+        save_part(part, parts)
+        del part
+        free_memory()
+    exporter.write(programs)
+
+
+def compile_program(args: argparse.Namespace) -> None:
+    """Compile the saved parts into one program, each built engine kept on disk until the program is written."""
+    parts = args.output_dir / PARTS
+    names = list(json.loads((args.output_dir / EXPORT_INFO).read_text())["programs"])
+    methods = {}
+    with offload_engines_to_disk():
+        for name in names:
+            print(f"Compiling {name}", flush=True)
+            program, inputs, options = load_part(parts, name)
+            compiled = torch_tensorrt.dynamo.compile(
+                program,
+                arg_inputs=inputs,
+                **{**TENSORRT_OPTIONS, **options},
+                enable_resource_partitioning=True,
+                max_partition_size=args.max_partition_size_mib << 20,
+                release_weights_after_build=True,
+            )
+            del program
+            methods[name] = export_graph(compiled, use_legacy_exporter=True, share_tensors=True)
+            del compiled
+            free_memory()
+        with patch.object(partitioner, "CapabilityBasedPartitioner", OneEnginePerDelegate):
+            edge = export_methods(methods, use_cuda_graphs=True)
+        program = edge.to_executorch(config=_with_tensorrt_alignment(backend_config()))
+        with (args.output_dir / PROGRAM).open("wb") as file:
+            program.write_to_file(file)
+    shutil.rmtree(parts)
+
+
+def main() -> None:
+    own = argparse.ArgumentParser(add_help=False)
+    own.add_argument(
+        "--max_partition_size_mib",
+        type=int,
+        default=640,
+        help="Most weights in one TensorRT engine, MiB. Smaller fits less memory but runs and builds slower.",
+    )
+    own.add_argument("--stage", choices=("prepare", "compile"), help=argparse.SUPPRESS)
+    args, recipe = parse_args(__doc__, "executorch_tensorrt", (own,))
+    if args.stage == "prepare":
+        prepare(args, recipe)
+    elif args.stage == "compile":
+        compile_program(args)
+    else:
+        args.output_dir = make_output_dir(
+            args.output_dir, f"{recipe.__name__}_executorch_tensorrt_one_program"
+        )
+        for stage in ("prepare", "compile"):
+            command = [
+                sys.executable,
+                __file__,
+                *sys.argv[1:],
+                f"--output_dir={args.output_dir}",
+                f"--stage={stage}",
+            ]
+            subprocess.run(command, check=True)
+        check_folder(args.output_dir)
+
+
+if __name__ == "__main__":
+    main()
