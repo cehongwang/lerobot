@@ -52,18 +52,26 @@ class Result:
 
 @pytest.fixture
 def executorch(monkeypatch):
-    """A stand-in ExecuTorch runtime; `programs` maps a file name to its function on host arrays."""
-    programs, calls, options = {}, [], []
+    """A stand-in ExecuTorch runtime; `programs` maps a file name, or `<file>:<method>` for a method other
+    than `forward`, to its function on host arrays."""
+    programs, calls, options, loads = {}, [], [], []
 
     def load(path):
-        def execute(inputs):
-            assert all(isinstance(value, Result) and value.device == CUDA for value in inputs), (
-                "programs only see device buffers"
-            )
-            calls.append(path.name)
-            return [Result(out) for out in programs[path.name](*(value.array for value in inputs))]
+        loads.append(path.name)
 
-        return SimpleNamespace(load_method=lambda name: SimpleNamespace(execute=execute))
+        def load_method(name):
+            key = path.name if name == "forward" else f"{path.name}:{name}"
+
+            def execute(inputs):
+                assert all(isinstance(value, Result) and value.device == CUDA for value in inputs), (
+                    "programs only see device buffers"
+                )
+                calls.append(key)
+                return [Result(out) for out in programs[key](*(value.array for value in inputs))]
+
+            return SimpleNamespace(execute=execute)
+
+        return SimpleNamespace(load_method=load_method)
 
     registry = SimpleNamespace(set_option=lambda backend, opts: options.append((backend, opts)))
     runtime = SimpleNamespace(load_program=load, backend_registry=registry)
@@ -73,7 +81,7 @@ def executorch(monkeypatch):
         SimpleNamespace(Runtime=SimpleNamespace(get=lambda: runtime), ExecuTorchResult=Result),
     )
     monkeypatch.setitem(sys.modules, "torch_tensorrt_executorch_runtime", SimpleNamespace())
-    return SimpleNamespace(programs=programs, calls=calls, options=options)
+    return SimpleNamespace(programs=programs, calls=calls, options=options, loads=loads)
 
 
 def chain_info(names, route="executorch_tensorrt", suffix=".pte", **info):
@@ -167,6 +175,24 @@ def test_a_split_prefix_reads_the_values_its_inputs_name(tmp_path, executorch):
     # key_0 = 3 * (state + 1) = 6 and key_1 = 5 * 2 * (state + 1) = 20.
     np.testing.assert_allclose(actions, [[26.0]])
     assert executorch.calls == ["embed.pte", "layers_0.pte", "layers_1.pte", "step.pte", "actions.pte"]
+
+
+def test_a_chain_in_one_file_runs_its_methods_and_loads_the_file_once(tmp_path, executorch):
+    """One `.pte` with a method per program holds the chain's weights in memory once."""
+    executorch.programs.update(
+        {
+            "policy.pte:step": lambda x_t, timestep: [x_t * timestep],
+            "policy.pte:actions": lambda x_t: [10 * x_t],
+        }
+    )
+    names = {"step": (["x_t", "timestep"], ["x_next"]), "actions": (["x_t"], ["action"])}
+    info = chain_info(names, inputs=["noise"], steps=["step"], timesteps=[1.0, 0.5])
+    for name, program in info["programs"].items():
+        program.update(file="policy.pte", method=name)
+    actions = ProgramChain(load_programs(tmp_path, info), info)(np.ones((2, 3), np.float32))
+    np.testing.assert_allclose(actions, 5.0)
+    assert executorch.loads == ["policy.pte"]
+    assert executorch.calls == ["policy.pte:step", "policy.pte:step", "policy.pte:actions"]
 
 
 def test_a_whole_policy_is_a_chain_of_one(tmp_path, executorch):

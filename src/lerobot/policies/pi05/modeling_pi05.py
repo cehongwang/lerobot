@@ -1388,8 +1388,8 @@ class PI05Policy(PreTrainedPolicy):
         images = []
         img_masks = []
 
-        # Get device from model parameters
-        device = next(self.parameters()).device
+        # The policy's device: an exporter may keep its weights in host memory and run them on this device.
+        device = torch.device(self.config.device)
 
         present_img_keys = [key for key in self.config.image_features if key in batch]
         missing_img_keys = [key for key in self.config.image_features if key not in batch]

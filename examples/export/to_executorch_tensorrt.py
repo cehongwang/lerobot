@@ -33,6 +33,17 @@ from executorch.exir.passes.memory_planning_pass import MemoryPlanningPass
 from executorch.exir.passes.propagate_device_pass import PropagateDeviceConfig
 
 
+def backend_config() -> ExecutorchBackendConfig:
+    return ExecutorchBackendConfig(
+        # The rollout hands each program its inputs, and takes its outputs, on the GPU.
+        propagate_device_config=PropagateDeviceConfig(
+            skip_h2d_for_method_inputs=True, skip_d2h_for_method_outputs=True
+        ),
+        enable_non_cpu_memory_planning=True,
+        memory_planning_pass=MemoryPlanningPass(alloc_graph_input=False, alloc_graph_output=False),
+    )
+
+
 def compile_part(part: Part, path: Path) -> None:
     with torch.no_grad():
         program = torch.export.export(part.module, part.inputs)
@@ -41,18 +52,7 @@ def compile_part(part: Part, path: Path) -> None:
     )
     del program
     torch_tensorrt.save(
-        engine,
-        str(path),
-        output_format="executorch",
-        use_cuda_graphs=True,
-        backend_config=ExecutorchBackendConfig(
-            # The rollout hands each program its inputs, and takes its outputs, on the GPU.
-            propagate_device_config=PropagateDeviceConfig(
-                skip_h2d_for_method_inputs=True, skip_d2h_for_method_outputs=True
-            ),
-            enable_non_cpu_memory_planning=True,
-            memory_planning_pass=MemoryPlanningPass(alloc_graph_input=False, alloc_graph_output=False),
-        ),
+        engine, str(path), output_format="executorch", use_cuda_graphs=True, backend_config=backend_config()
     )
 
 

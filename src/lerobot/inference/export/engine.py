@@ -75,9 +75,9 @@ def load_programs(folder: Path, info: dict) -> Mapping[str, Program]:
 
         return load_tensorrt_programs(folder, programs)
     if route == "executorch_tensorrt":
-        from .executorch import ExecuTorchProgram
+        from .executorch import load_executorch_programs
 
-        return {name: ExecuTorchProgram(folder / p["file"]) for name, p in programs.items()}
+        return load_executorch_programs(folder, programs)
     if route == "torch_tensorrt":
         from .aoti import AOTInductorProgram
 
