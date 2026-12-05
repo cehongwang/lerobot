@@ -15,8 +15,8 @@
 """Export a trained policy as one ExecuTorch program that runs on TensorRT, with no PyTorch at run time.
 
 Like to_executorch_tensorrt.py, but the folder holds one `.pte` file with a method for each part of the
-chain, and Torch-TensorRT splits each part into engines of at most --max_partition_size_mib of weights,
-so pi0.5's language model is one part instead of six. Run it on the board that will run the policy:
+chain, and Torch-TensorRT splits a part with more than --max_partition_size_mib of weights into several
+engines. Run it on the board that will run the policy:
 
     python examples/export/to_executorch_tensorrt_one_program.py \\
         --policy.path=lerobot/pi05_base --task="pick up the red block"
@@ -130,9 +130,7 @@ def load_part(
                             torch.nn.Parameter(empty, tensor.requires_grad) if is_parameter else empty
                         )
                     table[key] = fresh[id(tensor)]
-    # low_memory maps a copy it writes to its own cache, so the saved file can go once it is read.
-    low_mem.map_weights(module, folder / f"{name}.safetensors")
-    (folder / f"{name}.safetensors").unlink()
+    low_mem.map_weights(module, existing_weights_file_for_mapping=folder / f"{name}.safetensors")
     for key, tensor in program.state_dict.items():
         is_parameter = isinstance(tensor, torch.nn.Parameter)
         program.state_dict[key] = module.get_parameter(key) if is_parameter else module.get_buffer(key)
@@ -144,9 +142,6 @@ def load_part(
 
 def prepare(args: argparse.Namespace, recipe) -> None:
     """Run the recipe's parts in PyTorch, one in memory at a time, saving each, and write the folder."""
-    if recipe.__name__ == "pi05":
-        # Torch-TensorRT splits the language model itself, so the recipe's groups of layers are not needed.
-        recipe.LANGUAGE_LAYERS_PER_PROGRAM = sys.maxsize
     parts = args.output_dir / PARTS
     parts.mkdir()
     exporter = recipe.Exporter(args)
@@ -199,7 +194,7 @@ def main() -> None:
     own.add_argument(
         "--max_partition_size_mib",
         type=int,
-        default=640,
+        default=1024,
         help="Most weights in one TensorRT engine, MiB. Smaller fits less memory but runs and builds slower.",
     )
     own.add_argument("--stage", choices=("prepare", "compile"), help=argparse.SUPPRESS)
