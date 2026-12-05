@@ -21,9 +21,8 @@ so pi0.5's language model is one part instead of six. Run it on the board that w
     python examples/export/to_executorch_tensorrt_one_program.py \\
         --policy.path=lerobot/pi05_base --task="pick up the red block"
 
-Then run the folder it writes with `lerobot-rollout --policy.path=<folder>`. It compiles inside Torch-TensorRT's
-`low_memory` block, whose `map_weights` comes with https://github.com/pytorch/TensorRT/pull/5005 and is not in a
-release yet.
+Then run the folder it writes with `lerobot-rollout --policy.path=<folder>`. It compiles inside Torch-TensorRT
+2.16's `low_memory` block (https://github.com/pytorch/TensorRT/pull/5005).
 
 A process keeps some of the memory of what it ran until it exits, so the export runs in three: one runs the
 recipe in PyTorch and saves each part's program, weights and example inputs; one compiles them, reading the
@@ -175,7 +174,9 @@ def compile_program(args: argparse.Namespace) -> None:
         for name in names:
             print(f"Compiling {name}", flush=True)
             with low_memory(
-                max_partition_size=args.max_partition_size_mib << 20, release_weights_after_build=True
+                stream_weights_from_disk=True,
+                max_partition_size=args.max_partition_size_mib << 20,
+                release_weights_after_build=True,
             ) as low_mem:
                 program, inputs, options = load_part(parts, name, low_mem)
                 compiled = torch_tensorrt.dynamo.compile(
@@ -205,8 +206,8 @@ def main() -> None:
     args, recipe = parse_args(__doc__, "executorch_tensorrt", (own,))
     if not hasattr(low_memory, "map_weights"):
         raise SystemExit(
-            f"Torch-TensorRT {torch_tensorrt.__version__} has no low_memory().map_weights, which this export "
-            "needs; install a build with https://github.com/pytorch/TensorRT/pull/5005."
+            f"This export needs Torch-TensorRT 2.16's low_memory().map_weights; {torch_tensorrt.__version__} has "
+            "none (https://github.com/pytorch/TensorRT/pull/5005)."
         )
     if args.stage == "prepare":
         prepare(args, recipe)
