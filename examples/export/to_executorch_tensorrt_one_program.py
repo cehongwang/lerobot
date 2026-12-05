@@ -30,8 +30,10 @@ weights from disk, into the `.pte`; the first then checks the folder with only t
 """
 
 import argparse
+import contextlib
 import json
 import shutil
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -42,6 +44,8 @@ import torch_tensorrt
 from build_engine import check_folder
 from common import TENSORRT_OPTIONS, Part, free_memory, make_output_dir, parse_args
 from to_executorch_tensorrt import backend_config
+from torch import nn
+from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 from torch.export.passes import move_to_device_pass
 from torch_tensorrt._compile import _with_tensorrt_alignment
 from torch_tensorrt.dynamo import CompilationSettings, low_memory
@@ -57,6 +61,8 @@ from torch_tensorrt.dynamo.tools import save_weights_for_mapping
 from torch_tensorrt.executorch import export as export_methods, partitioner
 
 from lerobot.inference.export.engine import EXPORT_INFO
+from lerobot.policies.common.openpi_checkpoint import _drop_unloaded
+from lerobot.policies.pretrained import _parameters_on_meta
 
 PROGRAM = "policy.pte"
 # What the first process saves for the second, deleted once the program is written.
@@ -70,12 +76,38 @@ class OneEnginePerDelegate(partitioner.CapabilityBasedPartitioner):
         super().__init__(*args, **kwargs, skip_horizontal_fusion=True)
 
 
+@contextlib.contextmanager
+def fake_cuda_weights(module: nn.Module, fake_mode: FakeTensorMode):
+    """Give `module` fake CUDA parameters, which hold no memory, and its buffers on the GPU, then its own back."""
+    saved = [(owner, dict(owner._parameters), dict(owner._buffers)) for owner in module.modules()]
+    fakes = {}
+    try:
+        with fake_mode:
+            for owner, parameters, _ in saved:
+                for name, parameter in parameters.items():
+                    if parameter is not None:
+                        if id(parameter) not in fakes:
+                            empty = torch.empty(parameter.shape, dtype=parameter.dtype, device="cuda")
+                            fakes[id(parameter)] = nn.Parameter(empty, requires_grad=False)
+                        owner._parameters[name] = fakes[id(parameter)]
+        for owner, _, buffers in saved:
+            for name, buffer in buffers.items():
+                if buffer is not None:
+                    owner._buffers[name] = buffer.cuda()
+        yield
+    finally:
+        for owner, parameters, buffers in saved:
+            owner._parameters.update(parameters)
+            owner._buffers.update(buffers)
+
+
 def lowered_program(part: Part) -> torch.export.ExportedProgram:
-    """The part's program as torch_tensorrt.dynamo.compile lowers it, here on the GPU, where the recipe's
-    CUDA autocast regions become explicit casts, so the program computes the same anywhere."""
+    """The part's program as torch_tensorrt.dynamo.compile lowers it, traced with fake CUDA weights: the recipe's
+    CUDA autocast regions become explicit casts, as on the GPU, with no weights copied there."""
     settings = CompilationSettings(**{**TENSORRT_OPTIONS, **part.tensorrt_options})
-    with torch.no_grad():
-        program = torch.export.export(part.module, part.inputs)
+    fake_mode = FakeTensorMode(allow_non_fake_inputs=True)
+    with fake_cuda_weights(part.module, fake_mode), torch.no_grad():
+        program = torch.export.export(part.module, tuple(fake_mode.from_tensor(x) for x in part.inputs))
     program = pre_export_lowering(program, settings)
     table = get_decompositions(
         settings.enable_experimental_decompositions,
@@ -100,7 +132,11 @@ def replace_weights(program: torch.export.ExportedProgram, device: str) -> None:
 
 def save_part(part: Part, folder: Path) -> None:
     """Save the part's weights as a file the compile maps from disk, and its program without them."""
+    weights = part.module.state_dict(keep_vars=True)
     program = lowered_program(part)
+    for name, tensor in program.state_dict.items():
+        if isinstance(tensor, FakeTensor):
+            program.state_dict[name] = weights[name]
     save_weights_for_mapping(program.module(), folder / f"{part.name}.safetensors")
     # Empty CPU tensors take no memory until written, so moving the program to the CPU copies no weights.
     replace_weights(program, "cpu")
@@ -140,8 +176,77 @@ def load_part(
     return program, [x.cuda() for x in inputs], options
 
 
+def checkpoint_keys(policy: nn.Module, model_file: str) -> dict[str, str]:
+    """Each policy tensor's key in the checkpoint, as the policy renames the keys when it loads one."""
+    with open(model_file, "rb") as file:
+        (size,) = struct.unpack("<Q", file.read(8))
+        header = json.loads(file.read(size))
+    header.pop("__metadata__", None)
+    keys = {}
+    for key, entry in header.items():
+        stub = {key: torch.empty(entry["shape"], device="meta")}
+        for name in policy._fix_pytorch_state_dict_keys(stub, policy.config):
+            keys[name if name.startswith("model.") else f"model.{name}"] = key
+    return keys
+
+
+def on_gpu_while_running(module: nn.Module) -> None:
+    """Have each submodule copy its own parameters and buffers to the GPU while it runs, and drop the copies after."""
+
+    def before(owner, args):
+        owner.__dict__["_host_tensors"] = (dict(owner._parameters), dict(owner._buffers))
+        # Through a host copy: a GPU copy straight from a private file mapping pins its pages, which makes the
+        # process keep its own copy of every page until the mapping goes.
+        for name, parameter in owner._parameters.items():
+            if parameter is not None and parameter.device.type != "cuda":
+                owner._parameters[name] = nn.Parameter(parameter.clone().cuda(), requires_grad=False)
+        for name, buffer in owner._buffers.items():
+            if buffer is not None and buffer.device.type != "cuda":
+                owner._buffers[name] = buffer.clone().cuda()
+
+    def after(owner, args, output):
+        parameters, buffers = owner.__dict__.pop("_host_tensors")
+        owner._parameters.update(parameters)
+        owner._buffers.update(buffers)
+
+    for owner in module.modules():
+        if owner._parameters or owner._buffers:
+            owner.register_forward_pre_hook(before)
+            owner.register_forward_hook(after)
+
+
+def mapped_checkpoint_modules(low_mem: low_memory):
+    """load_checkpoint_modules, with each module's weights mapped from the checkpoint in their dtypes, not copied
+    to the GPU; a module copies its own there only while it runs."""
+    keys = {}
+
+    def load(policy_cls, model_file, config, modules, **kwargs):
+        with _parameters_on_meta():
+            policy = policy_cls(config, **kwargs)
+        if not keys:
+            keys.update(checkpoint_keys(policy, model_file))
+        for name in modules:
+            low_mem.map_weights(
+                policy.get_submodule(name),
+                model_file,
+                checkpoint_key=lambda key, name=name: keys[f"{name}.{key}"],
+            )
+        _drop_unloaded(policy)
+        on_gpu_while_running(policy.eval())
+        return policy
+
+    return load
+
+
 def prepare(args: argparse.Namespace, recipe) -> None:
     """Run the recipe's parts in PyTorch, one in memory at a time, saving each, and write the folder."""
+    with low_memory(stream_weights_from_disk=True) as low_mem:
+        if hasattr(recipe, "load_checkpoint_modules"):
+            recipe.load_checkpoint_modules = mapped_checkpoint_modules(low_mem)
+        save_parts(args, recipe)
+
+
+def save_parts(args: argparse.Namespace, recipe) -> None:
     parts = args.output_dir / PARTS
     parts.mkdir()
     exporter = recipe.Exporter(args)

@@ -20,13 +20,12 @@ embeddings with the policy's own tokenizer and full embedding table, which the f
 the folder runs any task. The program digitizes the state and adds its tokens after the task's, from the
 few embedding rows the state and the end of the prompt can use, so it holds no copy of the 1 GiB table.
 
-The chain is the embeddings, the language model in groups of three layers, one denoising step, and the
-actions. Each part is built in its own process with only its own weights in memory, so an 8 GB board can
-export it.
+The chain is the prefix (the embeddings and the whole language model), one denoising step, and the actions.
+Each part is built in its own process with only its own weights in memory; a route that splits a part into
+engines by size, such as to_executorch_tensorrt_one_program.py, splits the prefix.
 """
 
 import argparse
-import math
 from collections.abc import Iterator
 from copy import copy
 
@@ -81,8 +80,6 @@ STEP_MODULES = (
     "model.time_mlp_in",
     "model.time_mlp_out",
 )
-# The most language model layers whose TensorRT build fits an 8 GB Jetson Orin Nano beside the rest.
-LANGUAGE_LAYERS_PER_PROGRAM = 3
 # The routes that compile with Torch-TensorRT, which share its engines.
 TORCH_TENSORRT_ROUTES = ("executorch_tensorrt", "torch_tensorrt")
 # The GPUs (compute capabilities) on which TensorRT runs the step faster with shared_kv_attention: an A100 and
@@ -109,9 +106,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def part_names(args: argparse.Namespace) -> list[str]:
-    depth = get_gemma_config(PreTrainedConfig.from_pretrained(args.policy_path).paligemma_variant).depth
-    groups = range(math.ceil(depth / LANGUAGE_LAYERS_PER_PROGRAM))
-    return ["embed", *(f"language_model_{group}" for group in groups), "step", "actions"]
+    return ["prefix", "step", "actions"]
 
 
 # What `Pi05PrepareStateTokenizerProcessorStep` writes before the state; the rollout tokenizes it.
@@ -286,9 +281,11 @@ class PI05Step(nn.Module):
                 # Fed the schedule step as a one-hot row, the new norm's projection returns that step's
                 # modulation exactly.
                 table = PiGemmaRMSNorm(norm.dim, norm.eps, cond_dim=len(timesteps)).to(device())
-                table.dense.weight.copy_(
-                    nn.functional.linear(cond.float(), norm.dense.weight.float(), norm.dense.bias.float()).T
+                # On cond's device: an exporter may keep the checkpoint's weights in host memory.
+                weight, bias = (
+                    t.to(cond.device, torch.float32) for t in (norm.dense.weight, norm.dense.bias)
                 )
+                table.dense.weight.copy_(nn.functional.linear(cond.float(), weight, bias).T)
                 table.dense.bias.zero_()
                 return table
 
@@ -398,6 +395,20 @@ class PI05LanguageModelLayers(nn.Module):
         return keys_values if self.last else (hidden_states, *keys_values)
 
 
+class PI05Prefix(nn.Module):
+    """The prefix: the raw frame, which cameras it holds and the task's embeddings in, the prefix's mask and every
+    language model layer's KV cache out, which the denoising step reads."""
+
+    def __init__(self, embed: PI05Embed, language_model: PI05LanguageModelLayers):
+        super().__init__()
+        self.embed = embed
+        self.language_model = language_model
+
+    def forward(self, *inputs: Tensor) -> tuple[Tensor, ...]:
+        hidden, prefix_pad_masks = self.embed(*inputs)
+        return (prefix_pad_masks, *self.language_model(hidden, prefix_pad_masks))
+
+
 class Exporter:
     """Reads a trained pi0.5 checkpoint one part at a time, and writes the folder around its programs."""
 
@@ -484,14 +495,6 @@ class Exporter:
         frame = tuple(torch.from_numpy(x).to(device()) for x in self.frame.values())
         present = torch.ones(len(self.cameras), dtype=torch.bool, device=device())
         inputs = (*frame, *self.task_inputs, present)
-        embed = PI05Embed(self.policy, self.observation)
-        del self.policy
-        with torch.no_grad():
-            hidden, prefix_pad_masks = embed(*inputs)
-        names = [*self.frame, TASK_EMBEDDINGS, TASK_LENGTH, CAMERAS_PRESENT]
-        yield Part("embed", embed, inputs, names, ["prefix_embs", "prefix_pad_masks"])
-        del embed
-        hidden_name, cache = "prefix_embs", {}
         depth = get_gemma_config(self.config.paligemma_variant).depth
         # TensorRT turns SDPA into its attention layer, which runs Gemma's 256-wide heads several times faster
         # on Jetson Thor (0.12 against 0.61 ms per layer) than the kernel it fuses from the eager matmuls;
@@ -499,33 +502,26 @@ class Exporter:
         # reads the prefix's cache with fewer queries, where the same layer stays slow; on the GPUs where it
         # helps, it is folded instead.
         torch_tensorrt = self.args.route in TORCH_TENSORRT_ROUTES
-        for group, first in enumerate(range(0, depth, LANGUAGE_LAYERS_PER_PROGRAM)):
-            layers = range(first, min(first + LANGUAGE_LAYERS_PER_PROGRAM, depth))
-            free_memory()
-            module = PI05LanguageModelLayers(
-                self.load_modules(*(f"{LANGUAGE_MODEL}.layers.{i}" for i in layers)).model,
-                layers,
-                "sdpa" if torch_tensorrt else "eager",
-            )
-            inputs = (hidden, prefix_pad_masks)
-            with torch.no_grad():
-                keys_values = module(*inputs)
-            cache_names = [f"past_{kind}_{i}" for i in layers for kind in ("key", "value")]
-            outputs = cache_names
-            if not module.last:
-                outputs = [f"hidden_{group}", *cache_names]
-                hidden, *keys_values = keys_values
-            cache.update(zip(cache_names, keys_values, strict=True))
-            yield Part(
-                f"language_model_{group}",
-                module,
-                inputs,
-                [hidden_name, "prefix_pad_masks"],
-                outputs,
-                tensorrt_options={"decompose_attention": False} if torch_tensorrt else {},
-            )
-            del module
-            hidden_name = outputs[0]
+        language_model = PI05LanguageModelLayers(
+            self.load_modules(*(f"{LANGUAGE_MODEL}.layers.{i}" for i in range(depth))).model,
+            range(depth),
+            "sdpa" if torch_tensorrt else "eager",
+        )
+        prefix = PI05Prefix(PI05Embed(self.policy, self.observation), language_model)
+        del self.policy, language_model
+        with torch.no_grad():
+            prefix_pad_masks, *keys_values = prefix(*inputs)
+        cache_names = [f"past_{kind}_{i}" for i in range(depth) for kind in ("key", "value")]
+        cache = dict(zip(cache_names, keys_values, strict=True))
+        yield Part(
+            "prefix",
+            prefix,
+            inputs,
+            [*self.frame, TASK_EMBEDDINGS, TASK_LENGTH, CAMERAS_PRESENT],
+            ["prefix_pad_masks", *cache_names],
+            tensorrt_options={"decompose_attention": False} if torch_tensorrt else {},
+        )
+        del prefix
         free_memory()
         step_model = self.load_modules(*STEP_MODULES).model
         if torch_tensorrt and gpu_capability() in SHARED_KV_ATTENTION_GPUS:
