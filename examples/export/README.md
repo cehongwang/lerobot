@@ -57,6 +57,8 @@ A few checkpoints cannot be exported: ACT with temporal ensembling, and pi0.5 wi
 
 To run an ONNX-TensorRT export on another board, copy the folder there and rebuild its engines with `python examples/export/build_engine.py <folder>`.
 
+`to_executorch_tensorrt_one_program.py` writes the same kind of folder as one program: the recipe's parts become one graph, its denoising steps a `scan` that Torch-TensorRT builds into a TensorRT loop, and Torch-TensorRT splits the program into engines of at most `--max_partition_size_mib` of weights (768 by default, which builds pi0.5 in under 7 GB on an 8 GB Jetson Orin Nano, with 19 GB of free disk). It takes the same arguments as `to_executorch_tensorrt.py`, but needs Torch-TensorRT 2.16, whose `low_memory` block ([pytorch/TensorRT#5005](https://github.com/pytorch/TensorRT/pull/5005)) keeps the weights in a file instead of memory and whose TensorRT loops ([pytorch/TensorRT#5133](https://github.com/pytorch/TensorRT/pull/5133)) run the denoising steps.
+
 ## Run
 
 Use the same calibrated robot and camera settings as when you recorded the training data:

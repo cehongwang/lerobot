@@ -286,9 +286,11 @@ class PI05Step(nn.Module):
                 # Fed the schedule step as a one-hot row, the new norm's projection returns that step's
                 # modulation exactly.
                 table = PiGemmaRMSNorm(norm.dim, norm.eps, cond_dim=len(timesteps)).to(device())
-                table.dense.weight.copy_(
-                    nn.functional.linear(cond.float(), norm.dense.weight.float(), norm.dense.bias.float()).T
+                # On cond's device: an exporter may keep the checkpoint's weights in host memory.
+                weight, bias = (
+                    t.to(cond.device, torch.float32) for t in (norm.dense.weight, norm.dense.bias)
                 )
+                table.dense.weight.copy_(nn.functional.linear(cond.float(), weight, bias).T)
                 table.dense.bias.zero_()
                 return table
 
