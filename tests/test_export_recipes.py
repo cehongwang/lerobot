@@ -490,7 +490,7 @@ def test_pi05_chain_reproduces_the_policy_for_any_task(
     args.output_dir.mkdir()
     engine = export_with_replay("pi05", args, monkeypatch)
     info = __import__("json").loads((args.output_dir / "export.json").read_text())
-    assert list(info["programs"]) == ["prefix", "step", "actions"]
+    assert list(info["programs"]) == ["embed", "language_model_0", "language_model_1", "step", "actions"]
     assert info["steps"] == ["step"] and info["timesteps"] == [1.0, 0.5]
 
     case = __import__("safetensors.numpy", fromlist=["load_file"]).load_file(
@@ -598,14 +598,14 @@ def test_pi05_empty_camera_slots_add_no_prefix_tokens(recipes, tmp_path, monkeyp
             ).parts()
         )
         with torch.no_grad():
-            lengths.append(part.module(*part.inputs)[0].shape[1])
+            lengths.append(part.module(*part.inputs)[1].shape[1])
     assert lengths[0] == lengths[1]
 
 
 @require_hf_token
 @pytest.mark.parametrize("route", ["executorch_tensorrt", "torch_tensorrt", "onnx_tensorrt", "torch.compile"])
 def test_pi05_language_model_hands_torch_tensorrt_sdpa_attention(recipes, tmp_path, monkeypatch, route):
-    """For the Torch-TensorRT routes the prefix's language model carries SDPA, which TensorRT must not decompose."""
+    """For the Torch-TensorRT routes the language model parts carry SDPA, which TensorRT must not decompose."""
     pytest.importorskip("transformers")
     torch.manual_seed(0)
     checkpoint, _ = pi05_checkpoint(tmp_path / "checkpoint", monkeypatch)
@@ -624,20 +624,13 @@ def test_pi05_language_model_hands_torch_tensorrt_sdpa_attention(recipes, tmp_pa
     sdpa = torch.ops.aten.scaled_dot_product_attention.default
     checked = 0
     for part in exporter.parts():
-        if part.name != "prefix":
+        if not part.name.startswith("language_model"):
             continue
         graph = torch.export.export(part.module, part.inputs).graph
-        # The vision tower's attention is its own; only the language model's depends on the route.
-        language_model_sdpa = [
-            node
-            for node in graph.nodes
-            if node.target == sdpa
-            and any("language_model" in path for path, _ in node.meta.get("nn_module_stack", {}).values())
-        ]
-        assert bool(language_model_sdpa) == torch_tensorrt, part.name
+        assert any(node.target == sdpa for node in graph.nodes) == torch_tensorrt, part.name
         assert part.tensorrt_options == ({"decompose_attention": False} if torch_tensorrt else {}), part.name
         checked += 1
-    assert checked == 1
+    assert checked == 2
 
 
 def test_pi05_shared_kv_attention_computes_gemma_eager_attention(recipes):
@@ -776,14 +769,12 @@ def test_pi05_parts_hold_linear_weights_in_bfloat16_and_compute_what_autocast_co
         "step": stock_step,
     }
     for part in exporter.parts():
-        # The prefix starts with the embeddings, which take the prefix's inputs.
-        name, module = ("embed", part.module.embed) if part.name == "prefix" else (part.name, part.module)
-        if name in stock:
-            linears = [layer for layer in module.modules() if isinstance(layer, torch.nn.Linear)]
-            assert linears and all(layer.weight.dtype == torch.bfloat16 for layer in linears), name
+        if part.name in stock:
+            linears = [layer for layer in part.module.modules() if isinstance(layer, torch.nn.Linear)]
+            assert linears and all(layer.weight.dtype == torch.bfloat16 for layer in linears), part.name
             with torch.no_grad():
                 torch.testing.assert_close(
-                    module(*part.inputs), stock.pop(name)(*part.inputs), rtol=0, atol=0
+                    part.module(*part.inputs), stock.pop(part.name)(*part.inputs), rtol=0, atol=0
                 )
     assert not stock
 
