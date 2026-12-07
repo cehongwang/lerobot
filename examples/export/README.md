@@ -57,7 +57,7 @@ A few checkpoints cannot be exported: ACT with temporal ensembling, and pi0.5 wi
 
 To run an ONNX-TensorRT export on another board, copy the folder there and rebuild its engines with `python examples/export/build_engine.py <folder>`.
 
-`to_executorch_tensorrt_one_program.py` writes the same kind of folder with one `.pte` file instead of one per part: each part is a method of that program, and Torch-TensorRT splits a part with more than `--max_partition_size_mib` of weights (1024 by default) into several engines. It takes the same arguments as `to_executorch_tensorrt.py`, but needs Torch-TensorRT 2.16, whose `low_memory` block ([pytorch/TensorRT#5005](https://github.com/pytorch/TensorRT/pull/5005)) it compiles in.
+`to_executorch_tensorrt_one_program.py` writes the same kind of folder with one `.pte` file instead of one per part: each part is a method of that program, and Torch-TensorRT splits a part with more than `--max_partition_size_mib` of weights (1024 by default) into several engines. A recipe's denoising steps become one `denoise` method, a `scan` over the timesteps that Torch-TensorRT builds into a TensorRT loop, so the rollout calls it once per chunk. It takes the same arguments as `to_executorch_tensorrt.py`, but needs Torch-TensorRT 2.16, whose `low_memory` block ([pytorch/TensorRT#5005](https://github.com/pytorch/TensorRT/pull/5005)) it compiles in and whose TensorRT loops ([pytorch/TensorRT#5133](https://github.com/pytorch/TensorRT/pull/5133)) build the denoising steps.
 
 ## Run
 

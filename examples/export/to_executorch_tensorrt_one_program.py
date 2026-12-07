@@ -31,6 +31,7 @@ weights from disk, into the `.pte`; the first then checks the folder with only t
 
 import argparse
 import contextlib
+import importlib.util
 import json
 import shutil
 import struct
@@ -45,6 +46,7 @@ from build_engine import check_folder
 from common import TENSORRT_OPTIONS, Part, free_memory, make_output_dir, parse_args
 from to_executorch_tensorrt import backend_config
 from torch import nn
+from torch._higher_order_ops.scan import scan
 from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 from torch.export.passes import move_to_device_pass
 from torch_tensorrt._compile import _with_tensorrt_alignment
@@ -60,7 +62,7 @@ from torch_tensorrt.dynamo.runtime._offloaded_engines import offload_engines_to_
 from torch_tensorrt.dynamo.tools import save_weights_for_mapping
 from torch_tensorrt.executorch import export as export_methods, partitioner
 
-from lerobot.inference.export.engine import EXPORT_INFO
+from lerobot.inference.export.engine import EXPORT_INFO, NOISE
 from lerobot.policies.common.openpi_checkpoint import _drop_unloaded
 from lerobot.policies.pretrained import _parameters_on_meta
 
@@ -74,6 +76,34 @@ class OneEnginePerDelegate(partitioner.CapabilityBasedPartitioner):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs, skip_horizontal_fusion=True)
+
+
+class Denoise(nn.Module):
+    """The recipe's denoising step once per timestep, as a scan that Torch-TensorRT builds into a TensorRT loop:
+    one engine runs every step, with one copy of the step's layers."""
+
+    def __init__(self, step: nn.Module, timesteps: list[float]):
+        super().__init__()
+        self.step = step
+        self.register_buffer("timesteps", torch.tensor(timesteps)[:, None])
+
+    def forward(self, *inputs: torch.Tensor) -> torch.Tensor:
+        *context, noise = inputs
+        x_t, _ = scan(lambda x_t, timestep: (self.step(*context, x_t, timestep), ()), noise, self.timesteps)
+        return x_t
+
+
+def as_denoise(part: Part, timesteps: list[float]) -> Part:
+    """The step part as one that takes the noise instead of x_t and the timestep, and returns the denoised x_t."""
+    inputs = (*part.inputs[:-2], part.inputs[-2])
+    return Part(
+        "denoise",
+        Denoise(part.module, timesteps),
+        inputs,
+        [*part.input_names[:-2], NOISE],
+        ["x_t"],
+        part.tensorrt_options,
+    )
 
 
 @contextlib.contextmanager
@@ -140,7 +170,9 @@ def save_part(part: Part, folder: Path) -> None:
     save_weights_for_mapping(program.module(), folder / f"{part.name}.safetensors")
     # Empty CPU tensors take no memory until written, so moving the program to the CPU copies no weights.
     replace_weights(program, "cpu")
-    program = move_to_device_pass(program, "cpu")
+    # move_to_device_pass leaves a scan body on the GPU, so the denoise part stays there.
+    if part.name != "denoise":
+        program = move_to_device_pass(program, "cpu")
     replace_weights(program, "meta")
     torch.export.save(program, folder / f"{part.name}.pt2")
     torch.save(([x.detach().cpu() for x in part.inputs], part.tensorrt_options), folder / f"{part.name}.pt")
@@ -172,6 +204,13 @@ def load_part(
         program.state_dict[key] = module.get_parameter(key) if is_parameter else module.get_buffer(key)
     if unmapped := [key for key, tensor in program.state_dict.items() if tensor.is_meta]:
         raise SystemExit(f"{name}: weights missing from {name}.safetensors: {unmapped[:5]}")
+    if name == "denoise":
+        for table in (program.state_dict, program.constants):
+            for key, tensor in table.items():
+                cuda = tensor.cuda()
+                table[key] = (
+                    nn.Parameter(cuda, tensor.requires_grad) if isinstance(tensor, nn.Parameter) else cuda
+                )
     inputs, options = torch.load(folder / f"{name}.pt")
     return program, [x.cuda() for x in inputs], options
 
@@ -194,6 +233,9 @@ def on_gpu_while_running(module: nn.Module) -> None:
     """Have each submodule copy its own parameters and buffers to the GPU while it runs, and drop the copies after."""
 
     def before(owner, args):
+        # A trace has fake CUDA weights already, and a scan body can't capture changes to a module.
+        if torch.compiler.is_compiling():
+            return
         owner.__dict__["_host_tensors"] = (dict(owner._parameters), dict(owner._buffers))
         # Through a host copy: a GPU copy straight from a private file mapping pins its pages, which makes the
         # process keep its own copy of every page until the mapping goes.
@@ -205,6 +247,8 @@ def on_gpu_while_running(module: nn.Module) -> None:
                 owner._buffers[name] = buffer.clone().cuda()
 
     def after(owner, args, output):
+        if torch.compiler.is_compiling():
+            return
         parameters, buffers = owner.__dict__.pop("_host_tensors")
         owner._parameters.update(parameters)
         owner._buffers.update(buffers)
@@ -250,8 +294,11 @@ def save_parts(args: argparse.Namespace, recipe) -> None:
     parts = args.output_dir / PARTS
     parts.mkdir()
     exporter = recipe.Exporter(args)
+    timesteps = getattr(exporter, "timesteps", None)
     programs = {}
     for part in exporter.parts():
+        if part.name == "step" and timesteps:
+            part = as_denoise(part, timesteps)
         programs[part.name] = {
             "file": PROGRAM,
             "method": part.name,
@@ -263,6 +310,12 @@ def save_parts(args: argparse.Namespace, recipe) -> None:
         del part
         free_memory()
     exporter.write(programs)
+    if "denoise" in programs:
+        # The denoise method runs the steps itself, so the rollout calls it once.
+        info = json.loads((args.output_dir / EXPORT_INFO).read_text())
+        info.pop("steps", None)
+        info.pop("timesteps", None)
+        (args.output_dir / EXPORT_INFO).write_text(json.dumps(info, indent=2) + "\n")
 
 
 def compile_program(args: argparse.Namespace) -> None:
@@ -308,6 +361,11 @@ def main() -> None:
         raise SystemExit(
             f"This export needs Torch-TensorRT 2.16's low_memory().map_weights; {torch_tensorrt.__version__} has "
             "none (https://github.com/pytorch/TensorRT/pull/5005)."
+        )
+    if importlib.util.find_spec("torch_tensorrt.dynamo.conversion.impl.loop") is None:
+        raise SystemExit(
+            f"This export needs Torch-TensorRT 2.16's TensorRT loops for scan; {torch_tensorrt.__version__} has "
+            "none (https://github.com/pytorch/TensorRT/pull/5133)."
         )
     if args.stage == "prepare":
         prepare(args, recipe)
