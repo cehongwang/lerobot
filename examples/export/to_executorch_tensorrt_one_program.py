@@ -12,9 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Export a trained policy as one ExecuTorch program that runs on TensorRT, with no PyTorch at run time.
+"""Export a trained pi0.5 policy as one ExecuTorch program that runs on TensorRT, with no PyTorch at run time.
 
-Like to_executorch_tensorrt.py, but the whole chunk is one program: the recipe's parts become one graph, its
+Like to_executorch_tensorrt.py, but the whole chunk is one program: the recipe's parts become one module, its
 denoising steps a scan that Torch-TensorRT builds into a TensorRT loop, and Torch-TensorRT splits the program
 into engines of at most --max_partition_size_mib of weights. Run it on the board that will run the policy:
 
@@ -59,6 +59,7 @@ from torch_tensorrt.executorch import partitioner
 from lerobot.inference.export.engine import EXPORT_INFO, NOISE
 from lerobot.policies.common.openpi_checkpoint import _drop_unloaded
 from lerobot.policies.pretrained import _parameters_on_meta
+from lerobot.utils.constants import OBS_STATE
 
 PROGRAM = "policy.pte"
 
@@ -70,52 +71,39 @@ class OneEnginePerDelegate(partitioner.CapabilityBasedPartitioner):
         super().__init__(*args, **kwargs, skip_horizontal_fusion=True)
 
 
-class Chain(nn.Module):
-    """The recipe's parts as one module, chained as the rollout chains their programs: each part reads the values
-    its inputs name, and the parts that take a timestep run once per timestep, as one scan."""
+class PI05Chunk(nn.Module):
+    """pi0.5's recipe parts as one module: the prefix, its language model's KV cache, the denoising steps as one
+    scan over the timesteps, and the actions. It takes the `embed` part's inputs and the noise."""
 
-    def __init__(self, parts: list[Part], input_names: list[str], timesteps: list[float]):
+    def __init__(self, parts: dict[str, Part], timesteps: list[float]):
         super().__init__()
-        self.parts = nn.ModuleList(part.module for part in parts)
-        self.names = [(part.input_names, part.output_names) for part in parts]
-        self.steps = ["timestep" in part.input_names for part in parts]
-        self.input_names = input_names
+        self.embed = parts["embed"].module
+        self.language_model = nn.ModuleList(
+            part.module for name, part in parts.items() if name.startswith("language_model_")
+        )
+        self.step = parts["step"].module
+        self.actions = parts["actions"].module
+        names = parts["embed"].input_names
+        self.state_index = names.index(OBS_STATE) if OBS_STATE in parts["actions"].input_names else None
         self.register_buffer("timesteps", torch.tensor(timesteps)[:, None])
 
-    def run(self, index: int, values: dict[str, torch.Tensor]) -> None:
-        inputs, outputs = self.names[index]
-        result = self.parts[index](*(values[name] for name in inputs))
-        values.update(zip(outputs, result if isinstance(result, tuple) else (result,), strict=True))
-
     def forward(self, *inputs: torch.Tensor) -> torch.Tensor:
-        values = dict(zip(self.input_names, inputs, strict=True))
-        steps = [index for index, step in enumerate(self.steps) if step]
+        *embed_inputs, noise = inputs
+        hidden, prefix_pad_masks = self.embed(*embed_inputs)
+        cache: list[torch.Tensor] = []
+        for layers in self.language_model:
+            outputs = layers(hidden, prefix_pad_masks)
+            if not layers.last:
+                hidden, *outputs = outputs
+            cache.extend(outputs)
 
         def step(x_t, timestep):
-            state = {**values, "x_t": x_t, "timestep": timestep}
-            for index in steps:
-                self.run(index, state)
-            return state["x_next"], ()
+            return self.step(prefix_pad_masks, *cache, x_t, timestep), ()
 
-        for index, is_step in enumerate(self.steps):
-            if not is_step:
-                self.run(index, values)
-            elif index == steps[0]:
-                values["x_t"], _ = scan(step, values[NOISE], self.timesteps)
-        return values[self.names[-1][1][0]]
-
-
-def chain_inputs(parts: list[Part], noise: torch.Tensor | None) -> dict[str, torch.Tensor]:
-    """The chain's inputs, by name: what a part reads that no earlier part makes, and the noise."""
-    inputs, made = {}, {"x_t", "timestep"}
-    for part in parts:
-        for name, tensor in zip(part.input_names, part.inputs, strict=True):
-            if name not in made:
-                inputs.setdefault(name, tensor)
-        made.update(part.output_names)
-    if noise is not None:
-        inputs[NOISE] = noise
-    return inputs
+        x_t, _ = scan(step, noise, self.timesteps)
+        if self.state_index is None:
+            return self.actions(x_t)
+        return self.actions(x_t, embed_inputs[self.state_index])
 
 
 def backend_config() -> ExecutorchBackendConfig:
@@ -263,6 +251,11 @@ def main() -> None:
     if args.check:
         check_folder(args.output_dir)
         return
+    if recipe.__name__ != "pi05":
+        raise SystemExit(
+            f"This export builds pi0.5's recipe as one program, not {recipe.__name__}'s; "
+            "export other policies with to_executorch_tensorrt.py."
+        )
     if not hasattr(low_memory, "map_weights") or not importlib.util.find_spec(
         "torch_tensorrt.dynamo.conversion.impl.loop"
     ):
@@ -278,19 +271,21 @@ def main() -> None:
         max_partition_size=args.max_partition_size_mib << 20,
         release_weights_after_build=True,
     ) as low_mem:
-        if hasattr(recipe, "load_checkpoint_modules"):
-            recipe.load_checkpoint_modules = mapped_checkpoint_modules(low_mem, files)
+        recipe.load_checkpoint_modules = mapped_checkpoint_modules(low_mem, files)
         exporter = recipe.Exporter(args)
-        parts = list(exporter.parts())
-        steps = any("timestep" in part.input_names for part in parts)
-        inputs = chain_inputs(parts, exporter.noise if steps else None)
-        chain = Chain(parts, list(inputs), exporter.timesteps if steps else [])
+        parts = {part.name: part for part in exporter.parts()}
+        embed = parts["embed"]
+        inputs = {**dict(zip(embed.input_names, embed.inputs, strict=True)), NOISE: exporter.noise}
+        chunk = PI05Chunk(parts, exporter.timesteps)
         # One program takes one set of options: a part's own, such as SDPA attention kept whole, apply to all.
-        options = {**TENSORRT_OPTIONS, **{k: v for part in parts for k, v in part.tensorrt_options.items()}}
-        outputs = parts[-1].output_names
-        del parts
+        options = {
+            **TENSORRT_OPTIONS,
+            **{k: v for part in parts.values() for k, v in part.tensorrt_options.items()},
+        }
+        outputs = parts["actions"].output_names
+        del parts, embed
         print("Compiling policy", flush=True)
-        program = exported_program(chain, tuple(inputs.values()), options)
+        program = exported_program(chunk, tuple(inputs.values()), options)
         with patch.object(partitioner, "CapabilityBasedPartitioner", OneEnginePerDelegate):
             torch_tensorrt.compile_and_save(
                 program,
@@ -300,7 +295,7 @@ def main() -> None:
                 save_options={"use_cuda_graphs": True, "backend_config": backend_config()},
                 **{**options, **low_mem.compile_settings},
             )
-        del program, chain
+        del program, chunk
         exporter.write({"policy": {"file": PROGRAM, "inputs": list(inputs), "outputs": outputs}})
     # The program runs the denoising steps itself.
     info = json.loads((args.output_dir / EXPORT_INFO).read_text())
