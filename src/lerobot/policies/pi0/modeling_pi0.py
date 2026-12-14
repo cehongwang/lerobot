@@ -707,6 +707,7 @@ class PI0Pytorch(nn.Module):  # see openpi `PI0Pytorch`
             use_cache=True,
         )
 
+        self._use_eager_expert_attention()
         return euler_integrate(
             lambda input_x_t, current_timestep: self.denoise_step(
                 state=state,
@@ -723,6 +724,12 @@ class PI0Pytorch(nn.Module):  # see openpi `PI0Pytorch`
             prev_chunk_left_over=kwargs.get("prev_chunk_left_over"),
             execution_horizon=kwargs.get("execution_horizon"),
         )
+
+    def _use_eager_expert_attention(self) -> None:
+        # Only on a change: a scan over the steps can't hold a write to the config.
+        expert_config = self.paligemma_with_expert.gemma_expert.model.config
+        if expert_config._attn_implementation != "eager":  # noqa: SLF001
+            expert_config._attn_implementation = "eager"  # noqa: SLF001
 
     def denoise_step(
         self,
@@ -747,7 +754,7 @@ class PI0Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         position_ids = prefix_offsets + torch.cumsum(suffix_pad_masks, dim=1) - 1
 
         full_att_2d_masks_4d = prepare_attention_masks_4d(full_att_2d_masks)
-        self.paligemma_with_expert.gemma_expert.model.config._attn_implementation = "eager"  # noqa: SLF001
+        self._use_eager_expert_attention()
 
         past_key_values = clone_past_key_values(past_key_values)
         outputs_embeds, _ = self.paligemma_with_expert.forward(

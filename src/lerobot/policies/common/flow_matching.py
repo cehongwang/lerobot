@@ -32,8 +32,10 @@ inference time. It is an argument to each of them rather than a property of the 
 passing the same one to both remains the caller's responsibility.
 """
 
+import contextlib
+import contextvars
 import enum
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Literal
 
 import torch
@@ -44,6 +46,29 @@ if TYPE_CHECKING:
 
 BetaSampler = Callable[[float, float, int], Tensor]
 """Draws ``bsize`` raw ``Beta(alpha, beta)`` samples as ``(alpha, beta, bsize) -> (bsize,)``."""
+
+_denoising_as_scan = contextvars.ContextVar("denoising_as_scan", default=False)
+
+
+@contextlib.contextmanager
+def denoising_as_scan() -> Iterator[None]:
+    """Within this block, :func:`euler_integrate` runs its steps as one ``torch.ops.higher_order.scan``.
+
+    ``torch.export`` traces a Python loop into one copy of the step per iteration; a scan keeps one
+    copy, which an exporter can build into a loop (Torch-TensorRT builds a TensorRT loop). Every policy
+    that samples through ``euler_integrate`` gets it without changes of its own::
+
+        with denoising_as_scan():
+            program = torch.export.export(policy_core, example_inputs)
+
+    The steps' arithmetic is the loop's, so the result matches it to rounding. RTC guidance, RTC debug
+    tracking and ``step_aware`` denoisers run Python per step, which a scan can't hold, and raise.
+    """
+    token = _denoising_as_scan.set(True)
+    try:
+        yield
+    finally:
+        _denoising_as_scan.reset(token)
 
 
 class FlowConvention(str, enum.Enum):
@@ -347,6 +372,22 @@ def euler_integrate(
     def uniform_time(step: int) -> float:
         return (1.0 + step * uniform_dt) if noise_at_one else step * uniform_dt
 
+    if _denoising_as_scan.get():
+        return _euler_scan(
+            velocity,
+            noise,
+            num_steps,
+            uniform_time,
+            uniform_dt,
+            clean_time,
+            step_aware=step_aware,
+            time_grid=time_grid,
+            velocity_scale=velocity_scale,
+            hard_prefix=hard_prefix,
+            hard_prefix_mask=hard_prefix_mask,
+            rtc_used=rtc_enabled or (rtc_processor is not None and rtc_processor.is_debug_enabled()),
+        )
+
     times = (
         torch.tensor([uniform_time(step) for step in range(num_steps)], dtype=torch.float32, device=device)
         if precompute_times and time_grid is None
@@ -418,4 +459,68 @@ def euler_integrate(
         if rtc_processor is not None and rtc_processor.is_debug_enabled():
             rtc_processor.track(time=rtc_time, x_t=x_t, v_t=v_t if noise_at_one else -v_t)
 
+    return x_t
+
+
+def _euler_scan(
+    velocity: Callable[[Tensor, Tensor, int], Tensor],
+    noise: Tensor,
+    num_steps: int,
+    uniform_time: Callable[[int], float],
+    uniform_dt: float,
+    clean_time: float,
+    *,
+    step_aware: bool,
+    time_grid: Tensor | None,
+    velocity_scale: Tensor | None,
+    hard_prefix: Tensor | None,
+    hard_prefix_mask: Tensor | None,
+    rtc_used: bool,
+) -> Tensor:
+    """:func:`euler_integrate`'s loop as one scan over the schedule; see :func:`denoising_as_scan`."""
+    from torch._higher_order_ops.scan import scan
+
+    if rtc_used:
+        raise ValueError(
+            "denoising_as_scan can't run RTC guidance or RTC debug tracking: they run Python per step"
+        )
+    if step_aware:
+        raise ValueError(
+            "denoising_as_scan can't run a step_aware denoiser: it takes the step as a Python int, "
+            "and a scan has one step body for every step"
+        )
+    prefix: tuple[Tensor, Tensor] | None = None
+    if hard_prefix is not None:
+        if hard_prefix_mask is None:
+            raise ValueError("hard_prefix_mask is required when hard_prefix is provided")
+        prefix = (hard_prefix, hard_prefix_mask)
+    bsize, device = noise.shape[0], noise.device
+    if time_grid is None:
+        times = torch.tensor(
+            [uniform_time(step) for step in range(num_steps)], dtype=torch.float32, device=device
+        )
+        rows: tuple[Tensor, ...] = (times,)
+    else:
+        rows = (
+            time_grid[:-1].to(dtype=torch.float32, device=device),
+            (time_grid[1:] - time_grid[:-1]).to(device),
+        )
+
+    def step(x_t: Tensor, row: tuple[Tensor, ...]) -> tuple[Tensor, tuple[()]]:
+        time_tensor = row[0].expand(bsize)
+        dt = row[1] if time_grid is not None else uniform_dt
+        if prefix is not None:
+            x_t = torch.where(prefix[1], prefix[0], x_t)
+            time_tensor = time_tensor[:, None].expand(bsize, x_t.shape[1])
+            time_tensor = torch.where(prefix[1][..., 0], clean_time, time_tensor)
+        update = dt * velocity(x_t, time_tensor, 0)
+        if velocity_scale is not None:
+            update = update * velocity_scale
+        x_next = x_t + update
+        if prefix is not None:
+            x_next = torch.where(prefix[1], prefix[0], x_next)
+        # A scan's carry keeps its dtype; the loop's could widen once, from a float32 dt or scale.
+        return x_next.to(noise.dtype), ()
+
+    x_t, _ = scan(step, noise, rows)
     return x_t
