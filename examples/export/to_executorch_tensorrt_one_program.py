@@ -23,7 +23,8 @@ into engines of at most --max_partition_size_mib of weights. Run it on the board
 
 Then run the folder it writes with `lerobot-rollout --policy.path=<folder>`. It needs Torch-TensorRT 2.16: its
 `low_memory` block (https://github.com/pytorch/TensorRT/pull/5005) keeps the weights in a file instead of
-memory, and its TensorRT loops (https://github.com/pytorch/TensorRT/pull/5133) run the denoising steps.
+memory, its TensorRT loops (https://github.com/pytorch/TensorRT/pull/5133) run the denoising steps, and its
+ExecuTorch save gives each engine a delegate of its own (https://github.com/pytorch/TensorRT/pull/5170).
 """
 
 import argparse
@@ -34,7 +35,6 @@ import os
 import struct
 import sys
 from pathlib import Path
-from unittest.mock import patch
 
 import torch
 import torch_tensorrt
@@ -53,7 +53,6 @@ from torch_tensorrt.dynamo.lowering import (
     pre_export_lowering,
     remove_alias_from_exported_program,
 )
-from torch_tensorrt.executorch import partitioner
 
 from lerobot.inference.export.engine import EXPORT_INFO, NOISE
 from lerobot.policies.common.openpi_checkpoint import _drop_unloaded
@@ -61,13 +60,6 @@ from lerobot.policies.pretrained import _parameters_on_meta
 from lerobot.utils.constants import OBS_STATE
 
 PROGRAM = "policy.pte"
-
-
-class OneEnginePerDelegate(partitioner.CapabilityBasedPartitioner):
-    """The TensorRT backend runs one engine per delegate, so independent engines are not grouped together."""
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs, skip_horizontal_fusion=True)
 
 
 class PI05Chunk(nn.Module):
@@ -279,8 +271,9 @@ def main() -> None:
     ):
         raise SystemExit(
             f"This export needs Torch-TensorRT 2.16, not {torch_tensorrt.__version__}: its low_memory().map_weights "
-            "(https://github.com/pytorch/TensorRT/pull/5005) and TensorRT loops "
-            "(https://github.com/pytorch/TensorRT/pull/5133)."
+            "(https://github.com/pytorch/TensorRT/pull/5005), TensorRT loops "
+            "(https://github.com/pytorch/TensorRT/pull/5133) and one engine per ExecuTorch delegate "
+            "(https://github.com/pytorch/TensorRT/pull/5170)."
         )
     args.output_dir = make_output_dir(args.output_dir, f"{recipe.__name__}_executorch_tensorrt_one_program")
     files = []
@@ -304,15 +297,14 @@ def main() -> None:
         del parts, embed
         print("Compiling policy", flush=True)
         program = exported_program(chunk, tuple(inputs.values()), options)
-        with patch.object(partitioner, "CapabilityBasedPartitioner", OneEnginePerDelegate):
-            torch_tensorrt.compile_and_save(
-                program,
-                str(args.output_dir / PROGRAM),
-                output_format="executorch",
-                arg_inputs=[x.cuda() for x in inputs.values()],
-                save_options={"use_cuda_graphs": True, "backend_config": backend_config()},
-                **{**options, **low_mem.compile_settings},
-            )
+        torch_tensorrt.compile_and_save(
+            program,
+            str(args.output_dir / PROGRAM),
+            output_format="executorch",
+            arg_inputs=[x.cuda() for x in inputs.values()],
+            save_options={"use_cuda_graphs": True, "backend_config": backend_config()},
+            **{**options, **low_mem.compile_settings},
+        )
         del program, chunk
         exporter.write({"policy": {"file": PROGRAM, "inputs": list(inputs), "outputs": outputs}})
     # The program runs the denoising steps itself.
