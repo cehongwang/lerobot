@@ -49,7 +49,6 @@ from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 from torch.export.passes import move_to_device_pass
 from torch_tensorrt.dynamo import CompilationSettings, low_memory
 from torch_tensorrt.dynamo.lowering import (
-    filter_decomposition_table,
     get_decompositions,
     pre_export_lowering,
     remove_alias_from_exported_program,
@@ -142,6 +141,26 @@ def fake_cuda_weights(module: nn.Module, fake_mode: FakeTensorMode):
             owner._buffers.update(buffers)
 
 
+def run_decompositions(
+    program: torch.export.ExportedProgram, settings: CompilationSettings
+) -> torch.export.ExportedProgram:
+    """Decompose `program` as torch_tensorrt.dynamo.compile does, in the Torch-TensorRT installed."""
+    try:
+        # Torch-TensorRT's main since December 2026, which dropped filter_decomposition_table.
+        from torch_tensorrt.dynamo.lowering._export_with_decomps import maybe_run_decompositions
+    except ImportError:
+        from torch_tensorrt.dynamo.lowering import filter_decomposition_table
+
+        table = get_decompositions(
+            settings.enable_experimental_decompositions,
+            settings.decompose_attention,
+            settings.use_distributed_mode_trace,
+            use_fp32_acc=settings.use_fp32_acc,
+        )
+        return program.run_decompositions(filter_decomposition_table(table, program.graph_module))
+    return maybe_run_decompositions(program, settings)
+
+
 def exported_program(module: nn.Module, inputs: tuple, options: dict) -> torch.export.ExportedProgram:
     """`module`'s program with its own weights, lowered as torch_tensorrt.dynamo.compile lowers it, on the host.
 
@@ -153,20 +172,19 @@ def exported_program(module: nn.Module, inputs: tuple, options: dict) -> torch.e
     fake_mode = FakeTensorMode(allow_non_fake_inputs=True)
     with fake_cuda_weights(module, fake_mode), torch.no_grad():
         program = torch.export.export(module, tuple(fake_mode.from_tensor(x) for x in inputs))
-    program = pre_export_lowering(program, settings)
-    table = get_decompositions(
-        settings.enable_experimental_decompositions,
-        settings.decompose_attention,
-        settings.use_distributed_mode_trace,
-        use_fp32_acc=settings.use_fp32_acc,
-    )
     program = remove_alias_from_exported_program(
-        program.run_decompositions(filter_decomposition_table(table, program.graph_module))
+        run_decompositions(pre_export_lowering(program, settings), settings)
     )
     for name, tensor in program.state_dict.items():
         if isinstance(tensor, FakeTensor):
             program.state_dict[name] = weights[name]
-    return move_to_device_pass(program, "cpu")
+    program = move_to_device_pass(program, "cpu")
+    # The pass records a value of None for the scan's subgraph, which Torch-TensorRT's fake tensor update would
+    # then take in place of the subgraph itself.
+    for node in program.graph_module.graph.find_nodes(op="get_attr"):
+        if "val" in node.meta and node.meta["val"] is None:
+            del node.meta["val"]
+    return program
 
 
 def checkpoint_keys(policy: nn.Module, model_file: str) -> dict[str, str]:
