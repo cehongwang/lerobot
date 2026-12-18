@@ -21,25 +21,26 @@ into engines of at most --max_partition_size_mib of weights. Run it on the board
     python examples/export/to_executorch_tensorrt_one_program.py \\
         --policy.path=lerobot/pi05_base --task="pick up the red block"
 
-Then run the folder it writes with `lerobot-rollout --policy.path=<folder>`. It needs Torch-TensorRT 2.16: its
-`low_memory` block (https://github.com/pytorch/TensorRT/pull/5005) keeps the weights in a file instead of
-memory, its TensorRT loops (https://github.com/pytorch/TensorRT/pull/5133) run the denoising steps, and its
-ExecuTorch save gives each engine a delegate of its own (https://github.com/pytorch/TensorRT/pull/5170).
+Then run the folder it writes with `lerobot-rollout --policy.path=<folder>`. It needs a Torch-TensorRT that has
+its `low_memory` block (https://github.com/pytorch/TensorRT/pull/5005), which keeps the weights in a file instead
+of memory, its TensorRT loops (https://github.com/pytorch/TensorRT/pull/5133), which run the denoising steps, and
+one engine per ExecuTorch delegate (https://github.com/pytorch/TensorRT/pull/5170). #5133 is not merged yet, so
+no released or nightly Torch-TensorRT runs this script: build Torch-TensorRT from source with all three.
 """
 
 import argparse
 import contextlib
 import importlib.util
+import inspect
 import json
-import os
 import struct
+import subprocess
 import sys
-from pathlib import Path
 
 import torch
 import torch_tensorrt
 from build_engine import check_folder
-from common import TENSORRT_OPTIONS, Part, make_output_dir, parse_args
+from common import TENSORRT_OPTIONS, Part, device, make_output_dir, parse_args
 from executorch.exir import ExecutorchBackendConfig
 from executorch.exir.passes.memory_planning_pass import MemoryPlanningPass
 from executorch.exir.passes.propagate_device_pass import PropagateDeviceConfig
@@ -223,9 +224,21 @@ def on_gpu_while_running(module: nn.Module) -> None:
             owner.register_forward_hook(after)
 
 
-def mapped_checkpoint_modules(low_mem: low_memory, files: list[Path]):
+def images_on(policy: nn.Module, image_device: torch.device) -> None:
+    """Have the policy's image preprocessing return its images on `image_device`: it puts them on its weights'
+    device, which is the host for mapped weights."""
+    preprocess = policy._preprocess_images
+
+    def on_device(batch):
+        images, masks = preprocess(batch)
+        return [image.to(image_device) for image in images], [mask.to(image_device) for mask in masks]
+
+    policy._preprocess_images = on_device
+
+
+def mapped_checkpoint_modules(low_mem: low_memory):
     """load_checkpoint_modules, with each module's weights mapped from the checkpoint in their dtypes, not copied
-    to the GPU; a module copies its own there only while it runs. Adds the files they're mapped from to `files`."""
+    to the GPU; a module copies its own there only while it runs."""
     keys = {}
 
     def load(policy_cls, model_file, config, modules, **kwargs):
@@ -239,13 +252,24 @@ def mapped_checkpoint_modules(low_mem: low_memory, files: list[Path]):
                 model_file,
                 checkpoint_key=lambda key, name=name: keys[f"{name}.{key}"],
             )
-            if low_mem.weights_file is not None:
-                files.append(low_mem.weights_file)
+        # Before dropping: eval() runs the policy's train(), which for a policy fine-tuned with frozen parts
+        # reaches parts that dropping removes.
+        policy.eval()
         _drop_unloaded(policy)
-        on_gpu_while_running(policy.eval())
+        on_gpu_while_running(policy)
+        images_on(policy, device())
         return policy
 
     return load
+
+
+def has_one_engine_per_delegate() -> bool:
+    """Whether Torch-TensorRT's ExecuTorch partitioner gives each engine a delegate of its own, as the backend
+    requires (https://github.com/pytorch/TensorRT/pull/5170). Without it the save fails after every engine is
+    built."""
+    from torch_tensorrt.executorch.partitioner import TensorRTPartitioner
+
+    return "skip_horizontal_fusion=True" in inspect.getsource(TensorRTPartitioner.partition)
 
 
 def main() -> None:
@@ -256,33 +280,48 @@ def main() -> None:
         default=768,
         help="Most weights in one TensorRT engine, MiB. Smaller fits less memory but runs and builds slower.",
     )
-    own.add_argument("--check", action="store_true", help=argparse.SUPPRESS)
+    own.add_argument("--compile", action="store_true", help=argparse.SUPPRESS)
     args, recipe = parse_args(__doc__, "executorch_tensorrt", (own,))
-    if args.check:
-        check_folder(args.output_dir)
-        return
     if recipe.__name__ != "pi05":
         raise SystemExit(
             f"This export builds pi0.5's recipe as one program, not {recipe.__name__}'s; "
             "export other policies with to_executorch_tensorrt.py."
         )
-    if not hasattr(low_memory, "map_weights") or not importlib.util.find_spec(
-        "torch_tensorrt.dynamo.conversion.impl.loop"
-    ):
-        raise SystemExit(
-            f"This export needs Torch-TensorRT 2.16, not {torch_tensorrt.__version__}: its low_memory().map_weights "
-            "(https://github.com/pytorch/TensorRT/pull/5005), TensorRT loops "
-            "(https://github.com/pytorch/TensorRT/pull/5133) and one engine per ExecuTorch delegate "
-            "(https://github.com/pytorch/TensorRT/pull/5170)."
+    missing = [
+        url
+        for url, present in (
+            ("https://github.com/pytorch/TensorRT/pull/5005", hasattr(low_memory, "map_weights")),
+            (
+                "https://github.com/pytorch/TensorRT/pull/5133",
+                importlib.util.find_spec("torch_tensorrt.dynamo.conversion.impl.loop") is not None,
+            ),
+            ("https://github.com/pytorch/TensorRT/pull/5170", has_one_engine_per_delegate()),
         )
-    args.output_dir = make_output_dir(args.output_dir, f"{recipe.__name__}_executorch_tensorrt_one_program")
-    files = []
+        if not present
+    ]
+    if missing:
+        raise SystemExit(
+            f"This export needs Torch-TensorRT changes that {torch_tensorrt.__version__} lacks: {', '.join(missing)}. "
+            "#5133 is not merged yet, so build Torch-TensorRT from source with #5005, #5133 and #5170."
+        )
+    if not args.compile:
+        # As run_route does: the compile runs in a child process, whose exit frees its memory and deletes the
+        # weights files, and this process then checks the folder with only the program in memory.
+        args.output_dir = make_output_dir(
+            args.output_dir, f"{recipe.__name__}_executorch_tensorrt_one_program"
+        )
+        subprocess.run(
+            [sys.executable, __file__, *sys.argv[1:], f"--output_dir={args.output_dir}", "--compile"],
+            check=True,
+        )
+        check_folder(args.output_dir)
+        return
     with low_memory(
         stream_weights_from_disk=True,
         max_partition_size=args.max_partition_size_mib << 20,
         release_weights_after_build=True,
     ) as low_mem:
-        recipe.load_checkpoint_modules = mapped_checkpoint_modules(low_mem, files)
+        recipe.load_checkpoint_modules = mapped_checkpoint_modules(low_mem)
         exporter = recipe.Exporter(args)
         parts = {part.name: part for part in exporter.parts()}
         embed = parts["embed"]
@@ -312,15 +351,6 @@ def main() -> None:
     info.pop("steps", None)
     info.pop("timesteps", None)
     (args.output_dir / EXPORT_INFO).write_text(json.dumps(info, indent=2) + "\n")
-    # The check runs in place of this process: an 8 GB board can't fit the policy beside what compiling kept.
-    # Python deletes the weights files when it exits, which it doesn't do for an exec.
-    for file in files:
-        file.unlink(missing_ok=True)
-    sys.stdout.flush()
-    os.execv(
-        sys.executable,
-        [sys.executable, __file__, *sys.argv[1:], f"--output_dir={args.output_dir}", "--check"],
-    )
 
 
 if __name__ == "__main__":

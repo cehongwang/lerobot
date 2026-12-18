@@ -1010,7 +1010,6 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
                     training_max_delay,
                 )
 
-        self._use_denoise_attention()
         return euler_integrate(
             lambda input_x_t, current_timestep: self.denoise_step(
                 prefix_pad_masks=prefix_pad_masks,
@@ -1029,12 +1028,6 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
             hard_prefix_mask=trained_prefix_mask,
             precompute_times=self.precompute_denoise_times,
         )
-
-    def _use_denoise_attention(self) -> None:
-        # Only on a change: a scan over the steps can't hold a write to the config.
-        expert_config = self.paligemma_with_expert.gemma_expert.model.config
-        if expert_config._attn_implementation != self.denoise_attn_implementation:  # noqa: SLF001
-            expert_config._attn_implementation = self.denoise_attn_implementation  # noqa: SLF001
 
     def denoise_step(
         self,
@@ -1061,7 +1054,9 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         position_ids = prefix_offsets + torch.cumsum(suffix_pad_masks, dim=1) - 1
 
         full_att_2d_masks_4d = self._prepare_attention_masks_4d(full_att_2d_masks)
-        self._use_denoise_attention()
+        self.paligemma_with_expert.gemma_expert.model.config._attn_implementation = (  # noqa: SLF001
+            self.denoise_attn_implementation
+        )
 
         past_key_values = clone_past_key_values(past_key_values)
         outputs_embeds, _ = self.paligemma_with_expert.forward(
@@ -1393,8 +1388,8 @@ class PI05Policy(PreTrainedPolicy):
         images = []
         img_masks = []
 
-        # The policy's device: an exporter may keep its weights in host memory and run them on this device.
-        device = torch.device(self.config.device)
+        # Get device from model parameters
+        device = next(self.parameters()).device
 
         present_img_keys = [key for key in self.config.image_features if key in batch]
         missing_img_keys = [key for key in self.config.image_features if key not in batch]

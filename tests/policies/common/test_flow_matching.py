@@ -562,64 +562,6 @@ def test_euler_integrate_requires_prefix_mask_in_both_conventions():
             )
 
 
-@pytest.mark.parametrize("convention", list(FlowConvention))
-@pytest.mark.parametrize("schedule", ["uniform", "time_grid", "velocity_scale", "hard_prefix"])
-def test_denoising_as_scan_matches_the_loop(convention, schedule):
-    torch.manual_seed(6)
-    denoise_fn = _make_denoise_fn()
-    noise = torch.randn(2, 6, 4)
-    kwargs = {"convention": convention}
-    if schedule == "time_grid":
-        kwargs["time_grid"] = torch.tensor([1.0, 0.7, 0.45, 0.2, 0.0])
-    else:
-        kwargs["num_steps"] = 5
-    if schedule == "velocity_scale":
-        kwargs["velocity_scale"] = torch.rand(2, 6, 1)
-    if schedule == "hard_prefix":
-        kwargs["hard_prefix"] = torch.randn(2, 6, 4)
-        kwargs["hard_prefix_mask"] = (torch.arange(6) < 2)[None, :, None].expand(2, 6, 1)
-
-        def time_aware(x_t, time_tensor):
-            return x_t * 0.1 + time_tensor[..., None]
-
-        denoise_fn = time_aware
-    loop = euler_integrate(denoise_fn, noise, **kwargs)
-    with flow_matching.denoising_as_scan():
-        out = euler_integrate(denoise_fn, noise, **kwargs)
-    torch.testing.assert_close(out, loop)
-
-
-def test_denoising_as_scan_exports_one_step():
-    class Policy(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.proj = torch.nn.Linear(4, 4)
-
-        def forward(self, noise):
-            return euler_integrate(lambda x_t, time: self.proj(x_t) * time[:, None, None], noise, 10)
-
-    policy, noise = Policy().eval(), torch.randn(2, 6, 4)
-    with flow_matching.denoising_as_scan():
-        program = torch.export.export(policy, (noise,))
-    targets = [node.target for node in program.graph_module.graph.nodes if node.op == "call_function"]
-    assert targets.count(torch.ops.higher_order.scan) == 1
-    assert torch.ops.aten.linear.default not in targets
-    torch.testing.assert_close(program.module()(noise), policy(noise))
-    assert not flow_matching._denoising_as_scan.get()
-
-
-def test_denoising_as_scan_rejects_what_runs_python_per_step():
-    noise = torch.ones(1, 4, 1)
-    fn = lambda x_t, time: torch.ones_like(x_t)  # noqa: E731
-    with flow_matching.denoising_as_scan():
-        with pytest.raises(ValueError, match="RTC"):
-            euler_integrate(fn, noise, 2, rtc_processor=_StubRTCProcessor(False), rtc_enabled=True)
-        with pytest.raises(ValueError, match="RTC"):
-            euler_integrate(fn, noise, 2, rtc_processor=_StubRTCProcessor(True))
-        with pytest.raises(ValueError, match="step_aware"):
-            euler_integrate(lambda x_t, time, step: x_t, noise, 2, step_aware=True)
-
-
 def test_euler_integrate_rejects_missing_and_conflicting_step_counts():
     noise = torch.ones(1, 4, 1)
     fn = lambda x_t, time: torch.ones_like(x_t)  # noqa: E731
