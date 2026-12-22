@@ -194,6 +194,120 @@ def test_export_refuses_a_part_the_recipe_does_not_build(tmp_path, monkeypatch):
     assert not compiled
 
 
+PULL = "https://github.com/pytorch/TensorRT/pull/"
+
+
+def write_torch_tensorrt(root, *, low_memory, loops, partitioner):
+    """A Torch-TensorRT package under `root` with or without what the one-program export checks for.
+
+    `low_memory` and `partitioner` are "missing" (the module or name can't be imported), "old" (there, without the
+    change) or "new"; `loops` says whether the TensorRT loop converter's module is there.
+    """
+    package = root / "torch_tensorrt"
+    files = {"__init__.py": '__version__ = "0.0.0+stub"\n', "dynamo/__init__.py": ""}
+    if low_memory != "missing":
+        method = "    def map_weights(self, model):\n        pass\n" if low_memory == "new" else "    pass\n"
+        files["dynamo/__init__.py"] = f"class low_memory:\n{method}"
+    if loops:
+        files |= {f"dynamo/conversion/{path}__init__.py": "" for path in ("", "impl/", "impl/loop/")}
+    if partitioner != "missing":
+        fusion = ", skip_horizontal_fusion=True" if partitioner == "new" else ""
+        files["executorch/__init__.py"] = ""
+        files["executorch/partitioner.py"] = (
+            "class TensorRTPartitioner:\n"
+            "    def partition(self, exported_program):\n"
+            f"        return CapabilityBasedPartitioner(exported_program, allows_single_node_partition=True{fusion})\n"
+        )
+    for path, text in files.items():
+        (package / path).parent.mkdir(parents=True, exist_ok=True)
+        (package / path).write_text(text)
+
+
+@pytest.fixture
+def one_program(monkeypatch, tmp_path):
+    """Load to_executorch_tensorrt_one_program.py against a Torch-TensorRT written by `write_torch_tensorrt`, and
+    return its globals."""
+    monkeypatch.syspath_prepend(str(EXAMPLES))
+
+    def load(low_memory="new", loops=True, partitioner="new"):
+        write_torch_tensorrt(tmp_path / "site", low_memory=low_memory, loops=loops, partitioner=partitioner)
+        monkeypatch.syspath_prepend(str(tmp_path / "site"))
+        for module in [m for m in sys.modules if m.split(".")[0] == "torch_tensorrt"]:
+            monkeypatch.delitem(sys.modules, module)
+        for module in (
+            "executorch.exir",
+            "executorch.exir.passes.memory_planning_pass",
+            "executorch.exir.passes.propagate_device_pass",
+        ):
+            monkeypatch.setitem(sys.modules, module, MagicMock())
+        return runpy.run_path(str(EXAMPLES / "to_executorch_tensorrt_one_program.py"))
+
+    yield load
+    for module in [m for m in sys.modules if m.split(".")[0] in ("torch_tensorrt", "common", "build_engine")]:
+        sys.modules.pop(module)
+
+
+@pytest.mark.parametrize(
+    "torch_tensorrt, missing",
+    [
+        ({}, []),
+        ({"low_memory": "missing"}, [5005]),
+        ({"low_memory": "old"}, [5005]),
+        ({"loops": False}, [5133]),
+        ({"partitioner": "missing"}, [5170]),
+        ({"partitioner": "old"}, [5170]),
+        ({"low_memory": "missing", "loops": False, "partitioner": "missing"}, [5005, 5133, 5170]),
+    ],
+)
+def test_one_program_export_lists_every_missing_torch_tensorrt_change(one_program, torch_tensorrt, missing):
+    """A Torch-TensorRT that lacks a change, even one whose module isn't there, still loads the script, which
+    lists every change it lacks."""
+    script = one_program(**torch_tensorrt)
+    assert script["missing_torch_tensorrt_changes"]() == [f"{PULL}{number}" for number in missing]
+
+
+def test_one_program_export_names_the_missing_changes_before_building(one_program, monkeypatch, tmp_path):
+    """Without #5170 the save would fail only after every engine is built, so the script stops at once."""
+    main = one_program(partitioner="old")["main"]
+    args = SimpleNamespace(compile=False, output_dir=tmp_path / "folder", max_partition_size_mib=768)
+    monkeypatch.setitem(main.__globals__, "parse_args", lambda *_: (args, SimpleNamespace(__name__="pi05")))
+    with pytest.raises(SystemExit, match=f"{PULL}5170") as stop:
+        main()
+    assert f"{PULL}5005" not in str(stop.value) and f"{PULL}5133" not in str(stop.value)
+    assert not args.output_dir.exists()
+
+
+def test_one_program_export_loads_a_policy_fine_tuned_with_frozen_parts(one_program, tmp_path):
+    """The export loads only the modules it maps and drops the others, which a policy fine-tuned with frozen
+    parts reaches from its own train(), as eval() runs it, so the policy goes to evaluation mode first."""
+    from safetensors.torch import save_file
+
+    class Policy(torch.nn.Module):
+        def __init__(self, config):
+            super().__init__()
+            self.config = config
+            self.mapped = torch.nn.Linear(2, 2)
+            self.frozen = torch.nn.Linear(2, 2)
+
+        def train(self, mode=True):
+            super().train(mode)
+            self.frozen.eval()  # as pi0.5 does with train_expert_only or freeze_vision_encoder
+            return self
+
+        def _fix_pytorch_state_dict_keys(self, state_dict, config):
+            return state_dict
+
+        def _preprocess_images(self, batch):
+            return [], []
+
+    model_file = tmp_path / "model.safetensors"
+    save_file({"mapped.weight": torch.zeros(2, 2), "mapped.bias": torch.zeros(2)}, str(model_file))
+    low_mem = SimpleNamespace(map_weights=lambda module, *_, **__: module.to_empty(device="cpu"))
+    load = one_program()["mapped_checkpoint_modules"](low_mem)
+    policy = load(Policy, str(model_file), SimpleNamespace(), ["mapped"])
+    assert policy.frozen is None and not policy.mapped.weight.is_meta and not policy.training
+
+
 def test_usage_examples_print_one_option_per_line():
     """--help prints each script's docstring, where a lone backslash would join the lines of its example."""
     import ast

@@ -736,6 +736,40 @@ def test_pi05_step_holds_the_schedule_modulation_instead_of_the_time_mlp(recipes
             torch.testing.assert_close(step(prefix_pad_masks, *cache, x_t, time), expected)
 
 
+@require_hf_token
+def test_pi05_step_builds_its_time_tables_on_the_device_it_runs_on(recipes, tmp_path, monkeypatch):
+    """With the policy's weights in host memory, as the one-program export maps them, the step still builds its
+    time tables on the device it runs on. The meta device stands in for the GPU."""
+    pytest.importorskip("transformers")
+    from lerobot.policies.pi_gemma import PiGemmaRMSNorm
+
+    checkpoint, _ = pi05_checkpoint(tmp_path / "checkpoint", monkeypatch)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    pi05 = importlib.import_module("pi05")
+    exporter = pi05.Exporter(
+        Namespace(
+            policy_path=str(checkpoint),
+            task="pick up the cube",
+            cameras=None,
+            max_task_tokens=None,
+            route="executorch_tensorrt",
+        )
+    )
+    policy = exporter.load_modules(*pi05.STEP_MODULES).model
+    embed_suffix = policy.embed_suffix
+
+    def embed_suffix_on_the_host(x_t, timesteps):
+        # The weights compute where they are, and the step's device gets the results.
+        outputs = embed_suffix(torch.zeros(x_t.shape, dtype=x_t.dtype), torch.tensor(exporter.timesteps))
+        return tuple(t.to("meta") if isinstance(t, torch.Tensor) else t for t in outputs)
+
+    monkeypatch.setattr(policy, "embed_suffix", embed_suffix_on_the_host)
+    monkeypatch.setattr(pi05, "device", lambda: torch.device("meta"))
+    step = pi05.PI05Step(policy, exporter.dt, exporter.timesteps)
+    tables = [m.dense.weight for m in step.modules() if isinstance(m, PiGemmaRMSNorm) and m.dense is not None]
+    assert tables and all(table.is_meta for table in tables)
+
+
 @require_cuda
 @require_hf_token
 def test_pi05_parts_hold_linear_weights_in_bfloat16_and_compute_what_autocast_computes(
