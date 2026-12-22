@@ -24,13 +24,13 @@ into engines of at most --max_partition_size_mib of weights. Run it on the board
 Then run the folder it writes with `lerobot-rollout --policy.path=<folder>`. It needs a Torch-TensorRT that has
 its `low_memory` block (https://github.com/pytorch/TensorRT/pull/5005), which keeps the weights in a file instead
 of memory, its TensorRT loops (https://github.com/pytorch/TensorRT/pull/5133), which run the denoising steps, and
-one engine per ExecuTorch delegate (https://github.com/pytorch/TensorRT/pull/5170). #5133 is not merged yet, so
-no released or nightly Torch-TensorRT runs this script: build Torch-TensorRT from source with all three.
+one engine per ExecuTorch delegate (https://github.com/pytorch/TensorRT/pull/5170): its main since December 22,
+2026, and no release yet.
 """
 
 import argparse
 import contextlib
-import importlib.util
+import importlib
 import inspect
 import json
 import struct
@@ -48,12 +48,6 @@ from torch import nn
 from torch._higher_order_ops.scan import scan
 from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 from torch.export.passes import move_to_device_pass
-from torch_tensorrt.dynamo import CompilationSettings, low_memory
-from torch_tensorrt.dynamo.lowering import (
-    get_decompositions,
-    pre_export_lowering,
-    remove_alias_from_exported_program,
-)
 
 from lerobot.inference.export.engine import EXPORT_INFO, NOISE
 from lerobot.policies.common.openpi_checkpoint import _drop_unloaded
@@ -134,39 +128,23 @@ def fake_cuda_weights(module: nn.Module, fake_mode: FakeTensorMode):
             owner._buffers.update(buffers)
 
 
-def run_decompositions(
-    program: torch.export.ExportedProgram, settings: CompilationSettings
-) -> torch.export.ExportedProgram:
-    """Decompose `program` as torch_tensorrt.dynamo.compile does, in the Torch-TensorRT installed."""
-    try:
-        # Torch-TensorRT's main since December 2026, which dropped filter_decomposition_table.
-        from torch_tensorrt.dynamo.lowering._export_with_decomps import maybe_run_decompositions
-    except ImportError:
-        from torch_tensorrt.dynamo.lowering import filter_decomposition_table
-
-        table = get_decompositions(
-            settings.enable_experimental_decompositions,
-            settings.decompose_attention,
-            settings.use_distributed_mode_trace,
-            use_fp32_acc=settings.use_fp32_acc,
-        )
-        return program.run_decompositions(filter_decomposition_table(table, program.graph_module))
-    return maybe_run_decompositions(program, settings)
-
-
 def exported_program(module: nn.Module, inputs: tuple, options: dict) -> torch.export.ExportedProgram:
     """`module`'s program with its own weights, lowered as torch_tensorrt.dynamo.compile lowers it, on the host.
 
     It is traced with fake CUDA weights, so the recipe's CUDA autocast regions become explicit casts, as on the
     GPU, with no weights copied there; then the program takes the module's weights and moves to the host.
     """
+    from torch_tensorrt.dynamo import CompilationSettings
+    from torch_tensorrt.dynamo.lowering import pre_export_lowering, remove_alias_from_exported_program
+    from torch_tensorrt.dynamo.lowering._export_with_decomps import maybe_run_decompositions
+
     settings = CompilationSettings(**options)
     weights = module.state_dict(keep_vars=True)
     fake_mode = FakeTensorMode(allow_non_fake_inputs=True)
     with fake_cuda_weights(module, fake_mode), torch.no_grad():
         program = torch.export.export(module, tuple(fake_mode.from_tensor(x) for x in inputs))
     program = remove_alias_from_exported_program(
-        run_decompositions(pre_export_lowering(program, settings), settings)
+        maybe_run_decompositions(pre_export_lowering(program, settings), settings)
     )
     for name, tensor in program.state_dict.items():
         if isinstance(tensor, FakeTensor):
@@ -236,7 +214,7 @@ def images_on(policy: nn.Module, image_device: torch.device) -> None:
     policy._preprocess_images = on_device
 
 
-def mapped_checkpoint_modules(low_mem: low_memory):
+def mapped_checkpoint_modules(low_mem):
     """load_checkpoint_modules, with each module's weights mapped from the checkpoint in their dtypes, not copied
     to the GPU; a module copies its own there only while it runs."""
     keys = {}
@@ -263,6 +241,20 @@ def mapped_checkpoint_modules(low_mem: low_memory):
     return load
 
 
+def has_map_weights() -> bool:
+    """Whether Torch-TensorRT's low_memory block maps a model's weights from a file
+    (https://github.com/pytorch/TensorRT/pull/5005)."""
+    from torch_tensorrt.dynamo import low_memory
+
+    return hasattr(low_memory, "map_weights")
+
+
+def has_loops() -> bool:
+    """Whether Torch-TensorRT builds a scan into a TensorRT loop (https://github.com/pytorch/TensorRT/pull/5133)."""
+    importlib.import_module("torch_tensorrt.dynamo.conversion.impl.loop")
+    return True
+
+
 def has_one_engine_per_delegate() -> bool:
     """Whether Torch-TensorRT's ExecuTorch partitioner gives each engine a delegate of its own, as the backend
     requires (https://github.com/pytorch/TensorRT/pull/5170). Without it the save fails after every engine is
@@ -270,6 +262,20 @@ def has_one_engine_per_delegate() -> bool:
     from torch_tensorrt.executorch.partitioner import TensorRTPartitioner
 
     return "skip_horizontal_fusion=True" in inspect.getsource(TensorRTPartitioner.partition)
+
+
+def missing_torch_tensorrt_changes() -> list[str]:
+    """The Torch-TensorRT pull requests this export needs that the installed Torch-TensorRT lacks. A change whose
+    module can't be imported is missing too, so the list is complete before anything builds."""
+    missing = []
+    for number, present in ((5005, has_map_weights), (5133, has_loops), (5170, has_one_engine_per_delegate)):
+        try:
+            found = present()
+        except ImportError:
+            found = False
+        if not found:
+            missing.append(f"https://github.com/pytorch/TensorRT/pull/{number}")
+    return missing
 
 
 def main() -> None:
@@ -287,23 +293,14 @@ def main() -> None:
             f"This export builds pi0.5's recipe as one program, not {recipe.__name__}'s; "
             "export other policies with to_executorch_tensorrt.py."
         )
-    missing = [
-        url
-        for url, present in (
-            ("https://github.com/pytorch/TensorRT/pull/5005", hasattr(low_memory, "map_weights")),
-            (
-                "https://github.com/pytorch/TensorRT/pull/5133",
-                importlib.util.find_spec("torch_tensorrt.dynamo.conversion.impl.loop") is not None,
-            ),
-            ("https://github.com/pytorch/TensorRT/pull/5170", has_one_engine_per_delegate()),
-        )
-        if not present
-    ]
+    missing = missing_torch_tensorrt_changes()
     if missing:
         raise SystemExit(
             f"This export needs Torch-TensorRT changes that {torch_tensorrt.__version__} lacks: {', '.join(missing)}. "
-            "#5133 is not merged yet, so build Torch-TensorRT from source with #5005, #5133 and #5170."
+            "Torch-TensorRT's main has all of them since December 22, 2026."
         )
+    from torch_tensorrt.dynamo import low_memory
+
     if not args.compile:
         # As run_route does: the compile runs in a child process, whose exit frees its memory and deletes the
         # weights files, and this process then checks the folder with only the program in memory.
