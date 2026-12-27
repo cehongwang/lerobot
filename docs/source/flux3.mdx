@@ -19,11 +19,12 @@ From the LeRobot checkout, install the training, policy, PEFT and EMA dependenci
 pip install -e ".[training,flux3,peft,diffusion]"
 ```
 
-The Video VAE also requires a torch/CUDA-compatible **NATTEN** wheel from https://whl.natten.org.
+The Video VAE also requires a torch/CUDA-compatible **NATTEN** wheel from its [GitHub releases](https://github.com/SHI-Labs/NATTEN/releases).
 For torch 2.11 with CUDA 12.8:
 
 ```bash
-uv pip install natten==0.21.6+torch2110cu128 --find-links https://whl.natten.org
+uv pip install natten==0.21.6+torch2110cu128 \
+    --find-links https://github.com/SHI-Labs/NATTEN/releases/expanded_assets/v0.21.6
 ```
 
 Use `natten==0.21.6+torch2100cu128` for torch 2.10, or build for your environment.

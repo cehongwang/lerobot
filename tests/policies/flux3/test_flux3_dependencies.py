@@ -64,7 +64,7 @@ def test_vae_dependency_errors(failure):
                 f3.load_video_vae(None)
             except ImportError as exc:
                 assert "requires NATTEN" in str(exc), exc
-                assert "whl.natten.org" in str(exc), exc
+                assert "github.com/SHI-Labs/NATTEN" in str(exc), exc
             else:
                 raise AssertionError("VAE construction should require NATTEN")
         """

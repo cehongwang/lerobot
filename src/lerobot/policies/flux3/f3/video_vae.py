@@ -1002,7 +1002,7 @@ def load_video_vae(
     except ImportError as e:
         raise ImportError(
             "The FLUX3 video VAE requires NATTEN. Install a torch/CUDA-matched wheel from "
-            "https://whl.natten.org; see docs/source/flux3.mdx."
+            "https://github.com/SHI-Labs/NATTEN/releases; see docs/source/flux3.mdx."
         ) from e
     params = ViTNormInferenceParams(
         use_compile=compile_model,
