@@ -12,10 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Export a trained pi0.5 policy as one ExecuTorch program that runs on TensorRT, with no PyTorch at run time.
+"""Export a trained policy as one ExecuTorch program that runs on TensorRT, with no PyTorch at run time.
 
-Like to_executorch_tensorrt.py, but the whole chunk is one program: the recipe's parts become one module, its
-denoising steps a scan that Torch-TensorRT builds into a TensorRT loop, and Torch-TensorRT splits the program
+ACT, SmolVLA and pi0 already have one module. For pi0.5 and GR00T N1.7, the recipe's parts become one module,
+its denoising steps a scan that Torch-TensorRT builds into a TensorRT loop. Torch-TensorRT splits the program
 into engines of at most --max_partition_size_mib of weights. Run it on the board that will run the policy:
 
     python examples/export/to_executorch_tensorrt_one_program.py \\
@@ -49,6 +49,7 @@ from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 from torch.export.passes import move_to_device_pass
 
 from lerobot.inference.export.engine import NOISE
+from lerobot.inference.export.prompt import TASK_EMBEDDINGS, TASK_LENGTH
 from lerobot.policies.common.openpi_checkpoint import _drop_unloaded
 from lerobot.policies.pretrained import _parameters_on_meta
 from lerobot.utils.constants import OBS_STATE
@@ -89,6 +90,87 @@ class PI05Chunk(nn.Module):
         if self.state_index is None:
             return self.actions(x_t)
         return self.actions(x_t, embed_inputs[self.state_index])
+
+
+class GrootChunk(nn.Module):
+    """GR00T N1.7's vision and language models, then one scan over all the diffusion blocks per timestep."""
+
+    def __init__(self, parts: dict[str, Part], timesteps: list[int]):
+        super().__init__()
+        self.vision = parts["vision"].module
+        self.language_model = nn.ModuleList(
+            part.module for name, part in parts.items() if name.startswith("language_model_")
+        )
+        self.keys_values = parts["keys_values"].module
+        self.steps = nn.ModuleList(part.module for name, part in parts.items() if name.startswith("step_"))
+        self.actions = parts["actions"].module
+        names = parts["vision"].input_names
+        self.state_index = names.index(OBS_STATE) if OBS_STATE in parts["actions"].input_names else None
+        self.register_buffer("timesteps", torch.tensor(timesteps, dtype=torch.float32)[:, None])
+
+    def forward(self, *inputs: torch.Tensor) -> torch.Tensor:
+        *frame, task_embeddings, task_length, noise = inputs
+        hidden, *deepstack, state = self.vision(*frame)
+        for layers in self.language_model:
+            features = [deepstack[i] for i in layers.deepstack_layers]
+            if layers.start == 0:
+                features.append(task_embeddings)
+            if layers.last:
+                vl_embeds, state_features = layers(hidden, *features, state, task_length)
+            else:
+                hidden = layers(hidden, *features)
+        # All timesteps read the same keys and values, in cross-attention block order.
+        cache = self.keys_values(vl_embeds)
+
+        def step(x_t, timestep):
+            offset = 0
+            carried = (state_features, x_t, timestep)
+            for blocks in self.steps:
+                end = offset + 2 * len(blocks.cross)
+                if blocks.last and blocks.start != 0:
+                    carried = (*carried, x_t)
+                result = blocks(*cache[offset:end], *carried, task_length)
+                if blocks.last:
+                    return result, ()
+                carried = result if blocks.start == 0 else (result, carried[1])
+                offset = end
+            raise ValueError("Missing final diffusion block.")
+
+        x_t, _ = scan(step, noise, self.timesteps)
+        if self.state_index is None:
+            return self.actions(x_t)
+        return self.actions(x_t, frame[self.state_index])
+
+
+def policy_part(exporter, low_mem) -> Part:
+    """One module with the inputs the rollout supplies, in the order the module takes them."""
+    parts = {}
+    for part in exporter.parts():
+        if low_mem is not None:
+            # Offload each finished part before the recipe loads the next. GR00T shares its prompt buffers
+            # with later parts, so leave the originals on the GPU when mapping this part's CPU copy.
+            low_mem.map_weights(part.module.cpu())
+        parts[part.name] = part
+    if "model" in parts:
+        return parts["model"]
+    if "vision" in parts:
+        first = parts["vision"]
+        chunk = GrootChunk(parts, exporter.timesteps)
+        prompt_names = [TASK_EMBEDDINGS, TASK_LENGTH]
+        prompt_inputs = exporter.task_inputs
+    else:
+        first = parts["embed"]
+        chunk = PI05Chunk(parts, exporter.timesteps)
+        prompt_names, prompt_inputs = [], ()
+    # One program takes one set of options: a part's own, such as SDPA attention kept whole, apply to all.
+    return Part(
+        "policy",
+        chunk,
+        (*first.inputs, *prompt_inputs, exporter.noise),
+        [*first.input_names, *prompt_names, NOISE],
+        parts["actions"].output_names,
+        {k: v for part in parts.values() for k, v in part.tensorrt_options.items()},
+    )
 
 
 def backend_config() -> ExecutorchBackendConfig:
@@ -285,11 +367,6 @@ def main() -> None:
     )
     own.add_argument("--compile", action="store_true", help=argparse.SUPPRESS)
     args, recipe = parse_args(__doc__, "executorch_tensorrt", (own,))
-    if recipe.__name__ != "pi05":
-        raise SystemExit(
-            f"This export builds pi0.5's recipe as one program, not {recipe.__name__}'s; "
-            "export other policies with to_executorch_tensorrt.py."
-        )
     missing = missing_torch_tensorrt_changes()
     if missing:
         raise SystemExit(
@@ -310,36 +387,32 @@ def main() -> None:
         )
         check_folder(args.output_dir)
         return
+    # Only pi0.5 constructs its modules on meta. The other recipes load real weights to run the test case.
+    stream = recipe.__name__ == "pi05"
     with low_memory(
-        stream_weights_from_disk=True,
+        stream_weights_from_disk=stream,
         max_partition_size=args.max_partition_size_mib << 20,
         release_weights_after_build=True,
     ) as low_mem:
-        recipe.load_checkpoint_modules = mapped_checkpoint_modules(low_mem)
+        if stream:
+            recipe.load_checkpoint_modules = mapped_checkpoint_modules(low_mem)
         exporter = recipe.Exporter(args)
-        parts = {part.name: part for part in exporter.parts()}
-        embed = parts["embed"]
-        inputs = {**dict(zip(embed.input_names, embed.inputs, strict=True)), NOISE: exporter.noise}
-        chunk = PI05Chunk(parts, exporter.timesteps)
-        # One program takes one set of options: a part's own, such as SDPA attention kept whole, apply to all.
-        options = {
-            **TENSORRT_OPTIONS,
-            **{k: v for part in parts.values() for k, v in part.tensorrt_options.items()},
-        }
-        outputs = parts["actions"].output_names
-        del parts, embed
+        policy = policy_part(exporter, None if stream else low_mem)
+        options = {**TENSORRT_OPTIONS, **policy.tensorrt_options}
         print("Compiling policy", flush=True)
-        program = exported_program(chunk, tuple(inputs.values()), options)
+        program = exported_program(policy.module, policy.inputs, options)
         torch_tensorrt.compile_and_save(
             program,
             str(args.output_dir / PROGRAM),
             output_format="executorch",
-            arg_inputs=[x.cuda() for x in inputs.values()],
+            arg_inputs=[x.cuda() for x in policy.inputs],
             save_options={"use_cuda_graphs": True, "backend_config": backend_config()},
             **{**options, **low_mem.compile_settings},
         )
-        del program, chunk
-        exporter.write({"policy": {"file": PROGRAM, "inputs": list(inputs), "outputs": outputs}})
+        del program
+        exporter.write(
+            {"policy": {"file": PROGRAM, "inputs": policy.input_names, "outputs": policy.output_names}}
+        )
 
 
 if __name__ == "__main__":

@@ -957,17 +957,25 @@ def test_embedding_tables_are_saved_in_bfloat16_only_when_that_is_exact(recipes,
 
 @pytest.mark.parametrize(
     "shape,names",
-    [((12, 16, 3), ["height", "width", "channels"]), ((3, 12, 16), ["channels", "height", "width"])],
+    [
+        ((12, 16, 3), ["height", "width", "channels"]),
+        ((12, 16, 3), ["height", "width", "rgb"]),
+        ((3, 12, 16), ["channels", "height", "width"]),
+    ],
 )
-def test_robot_frame_cameras_are_hwc_whatever_the_dataset_layout(recipes, shape, names):
+def test_robot_frame_cameras_are_hwc_whatever_the_dataset_layout(recipes, monkeypatch, shape, names):
     common = importlib.import_module("common")
     features = {
         "observation.images.front": {"dtype": "video", "shape": shape, "names": names},
         "observation.state": {"dtype": "float32", "shape": (6,), "names": None},
         "action": {"dtype": "float32", "shape": (6,), "names": None},
     }
-    frame = common.frame_from_dataset(features)
+    metadata = dataset_metadata(features, ["pick the cup"])
+    monkeypatch.setattr(common, "LeRobotDatasetMetadata", lambda *a, **kw: metadata)
+    args = Namespace(dataset="test", dataset_root=None, task=None)
+    _, frame, config = common.dataset_frame(args, SimpleNamespace())
     assert frame["observation.images.front"].shape == (12, 16, 3)
+    assert config.input_features["observation.images.front"].shape == (3, 12, 16)
     assert frame["observation.images.front"].dtype == np.uint8
     assert frame["observation.state"].shape == (6,) and "action" not in frame
 

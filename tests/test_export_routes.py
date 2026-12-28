@@ -279,18 +279,103 @@ def test_one_program_export_names_the_missing_changes_before_building(one_progra
     assert not args.output_dir.exists()
 
 
+@pytest.mark.parametrize("recipe", ["act", "smolvla", "generic", "pi05", "groot"])
 def test_one_program_export_compiles_in_its_own_process_then_checks_the_folder(
-    one_program, monkeypatch, tmp_path
+    one_program, monkeypatch, tmp_path, recipe
 ):
     """Like every route, it fails at export time, not first on the robot, when its program misses the test case."""
     main = one_program()["main"]
     args = SimpleNamespace(compile=False, output_dir=tmp_path / "folder", max_partition_size_mib=768)
     events = []
-    monkeypatch.setitem(main.__globals__, "parse_args", lambda *_: (args, SimpleNamespace(__name__="pi05")))
+    monkeypatch.setitem(main.__globals__, "parse_args", lambda *_: (args, SimpleNamespace(__name__=recipe)))
     monkeypatch.setitem(main.__globals__, "check_folder", events.append)
     monkeypatch.setattr(subprocess, "run", lambda command, check: events.append(command[-1]))
     main()
     assert events == ["--compile", tmp_path / "folder"]
+
+
+@pytest.mark.parametrize("noise", [False, True], ids=["act", "task_chunk"])
+def test_one_program_keeps_a_whole_recipes_inputs_and_options(one_program, noise):
+    script = one_program()
+    from common import Part
+
+    names = ["observation.state", "noise"] if noise else ["observation.state"]
+    model = Part("model", torch.nn.Linear(2, 2), tuple(torch.ones(2) for _ in names), names, ["action"])
+    model.tensorrt_options = {"decompose_attention": False}
+    exporter = SimpleNamespace(parts=lambda: iter([model]))
+    low_mem = MagicMock()
+    assert script["policy_part"](exporter, low_mem) is model
+    low_mem.map_weights.assert_called_once_with(model.module)
+
+
+@pytest.mark.parametrize("groups", [[(0, 5)], [(0, 2), (2, 3), (3, 5)]])
+def test_groot_one_program_reproduces_the_action_head(one_program, groups):
+    pytest.importorskip("transformers")
+    pytest.importorskip("diffusers")
+    script = one_program()
+    import groot
+    from common import Part
+    from transformers.feature_extraction_utils import BatchFeature
+
+    from tests.test_groot_export_split import REAL, constants, tiny_head
+
+    class Vision(torch.nn.Module):
+        def forward(self, image, state):
+            return image, image * 2, state + 1
+
+    class Language(torch.nn.Module):
+        start, last, deepstack_layers = 0, True, [0]
+
+        def forward(self, image, deepstack, task, state, length):
+            return torch.cat((image + deepstack, task[None]), dim=1), state
+
+    class Actions(torch.nn.Module):
+        def forward(self, actions, state):
+            return actions + state[0, :, :4]
+
+    torch.manual_seed(14)
+    head, fixed = tiny_head(), constants()
+    image, state, noise = torch.randn(1, 3, 32), torch.randn(1, 1, 32), torch.randn(3, 4)
+    task, length = fixed["task_embeddings"], fixed["task_length"]
+    with torch.no_grad():
+        expected = head.get_action_with_features(
+            torch.cat((image + image * 2, task[None]), dim=1)[:, :REAL],
+            state + 1,
+            fixed["embodiment_id"],
+            BatchFeature(
+                {
+                    "image_mask": fixed["image_mask"][:, :REAL],
+                    "backbone_attention_mask": torch.ones(1, REAL, dtype=torch.bool),
+                }
+            ),
+            BatchFeature({}),
+            noise=noise[None],
+        )["action_pred"][0]
+    parts = [
+        Part("vision", Vision(), (image, state), ["image", "observation.state"], ["hidden", "deep", "state"]),
+        Part(
+            "language_model_0",
+            Language(),
+            (image, image, task, state, length),
+            ["hidden", "deep", "task_embeddings", "state", "task_length"],
+            ["vl", "state_features"],
+        ),
+        Part("keys_values", groot.GrootKeysValues(head, False), (image,), ["vl"], []),
+    ]
+    for i, (start, stop) in enumerate(groups):
+        step = groot.GrootStep(head, fixed, start, stop, False, 1 / 3)
+        parts.append(Part(f"step_{i}", step, (), [], []))
+    parts.append(Part("actions", Actions(), (noise, state), ["x_t", "observation.state"], ["action"]))
+    exporter = SimpleNamespace(
+        parts=lambda: iter(parts), noise=noise, timesteps=[0, 333, 666], task_inputs=(task, length)
+    )
+    policy = script["policy_part"](exporter, MagicMock())
+    assert policy.input_names == ["image", "observation.state", "task_embeddings", "task_length", "noise"]
+    with torch.no_grad():
+        actual = policy.module(*policy.inputs)
+        captured = torch.export.export(policy.module, policy.inputs).module()(*policy.inputs)
+    torch.testing.assert_close(actual, Actions()(expected, state), rtol=0, atol=1e-6)
+    torch.testing.assert_close(captured, actual, rtol=0, atol=1e-6)
 
 
 def test_one_program_export_loads_a_policy_fine_tuned_with_frozen_parts(one_program, tmp_path):

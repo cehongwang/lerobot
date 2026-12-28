@@ -812,6 +812,7 @@ class Exporter:
         self.constants["head_embeds"] = text[:, :head]
         task_embeddings = F.pad(text[0, head:], (0, 0, 0, self.prompt["max_tokens"] - (text.shape[1] - head)))
         task_length = torch.tensor([text.shape[1] - head], device=device())
+        self.task_inputs = (task_embeddings, task_length)
         depth, hidden_name = self.model_config.select_layer, "image_embeds"
         for group, first in enumerate(range(0, depth, LANGUAGE_LAYERS_PER_PROGRAM)):
             stop = min(first + LANGUAGE_LAYERS_PER_PROGRAM, depth)
@@ -937,6 +938,7 @@ class Exporter:
         table = policy._groot_model.backbone.language_model.get_input_embeddings().weight
         save_embedding_table(table, self.args.output_dir / self.prompt["embeddings"])
         del policy, table
+        steps = [name for name in programs if name.startswith("step_")]
         write_folder(
             self.args,
             self.folder_config,
@@ -944,8 +946,8 @@ class Exporter:
             self.noise,
             self.expected_actions,
             programs,
-            steps=[name for name in programs if name.startswith("step_")],
-            timesteps=self.timesteps,
+            steps=steps,
+            timesteps=self.timesteps if steps else [],
             image_resize=self.image_resize,
             prompt=self.prompt,
         )

@@ -41,23 +41,30 @@ python examples/export/to_executorch_tensorrt.py \
 
 Each script compiles any supported policy one way. All use [TensorRT](https://developer.nvidia.com/tensorrt), NVIDIA's compiler for its GPUs. If you are not sure, start with ExecuTorch-TensorRT: it is fast and small, and it runs without PyTorch.
 
-| script                      | writes                      | needs PyTorch to run |
-| --------------------------- | --------------------------- | -------------------- |
-| `to_executorch_tensorrt.py` | ExecuTorch `.pte` programs  | no                   |
-| `to_onnx_tensorrt.py`       | TensorRT `.engine` files    | no                   |
-| `to_torch_tensorrt.py`      | AOTInductor `.pt2` packages | yes                  |
+| script                                  | writes                      | needs PyTorch to run |
+| --------------------------------------- | --------------------------- | -------------------- |
+| `to_executorch_tensorrt.py`             | ExecuTorch `.pte` programs  | no                   |
+| `to_executorch_tensorrt_one_program.py` | One ExecuTorch `policy.pte` | no                   |
+| `to_onnx_tensorrt.py`                   | TensorRT `.engine` files    | no                   |
+| `to_torch_tensorrt.py`                  | AOTInductor `.pt2` packages | yes                  |
 
 Some policies need more arguments:
 
 - **SmolVLA and GR00T** take their camera names and a task from the dataset they were trained on: add `--dataset.repo_id=<user>/so101_dataset`, and `--task="<one of its tasks>"` to pick a task other than its first. A GR00T folder then runs any task you give it; a SmolVLA folder runs only that task.
-- **pi0** takes the task it will run: add `--task="pick up the block"`. Like a SmolVLA folder, the folder runs only that task. For a float32 checkpoint such as `lerobot/pi0_base` that program is about 10 GB, so export it on a board with more memory than the Orin Nano.
+- **pi0** takes the task it will run: add `--task="pick up the block"`. Like a SmolVLA folder, the folder runs only that task. For the float32 `lerobot/pi0_base` checkpoint, `to_executorch_tensorrt.py` writes about 10 GB. The one-program script wrote 22 GB on a Jetson AGX Thor with the default partition size. Export it on a board with more memory than the Orin Nano.
 - **pi0.5** takes one task it was trained on, for the export's own check: add `--task="pick up the block and place it in the cup"`. The folder then runs any task you give it.
 
 A few checkpoints cannot be exported: ACT with temporal ensembling, and pi0.5 with visual or proprioceptive memory.
 
 To run an ONNX-TensorRT export on another board, copy the folder there and rebuild its engines with `python examples/export/build_engine.py <folder>`.
 
-For pi0.5, `to_executorch_tensorrt_one_program.py` writes the same kind of folder as one program: the recipe's parts become one module, its denoising steps a `scan` that Torch-TensorRT builds into a TensorRT loop, and Torch-TensorRT splits the program into engines of at most `--max_partition_size_mib` of weights (768 by default, sized for an 8 GB Jetson Orin Nano). The export needs about 19 GB of free disk. It takes the same arguments as `to_executorch_tensorrt.py` (other policies export with that script). It needs Torch-TensorRT's `low_memory` block ([pytorch/TensorRT#5005](https://github.com/pytorch/TensorRT/pull/5005)), which keeps the weights in a file instead of memory, its TensorRT loops ([pytorch/TensorRT#5133](https://github.com/pytorch/TensorRT/pull/5133)), which run the denoising steps, and one engine per ExecuTorch delegate ([pytorch/TensorRT#5170](https://github.com/pytorch/TensorRT/pull/5170)). Torch-TensorRT's main has all three, but it needs a nightly build of PyTorch 2.17, which this branch's `torch<2.17` does not allow yet. No release has all three.
+### One ExecuTorch program
+
+`to_executorch_tensorrt_one_program.py` takes the same arguments as `to_executorch_tensorrt.py` for all five policies. It writes one `policy.pte` per folder. One program can hold several TensorRT engines: `--max_partition_size_mib` sets the weight budget per engine (768 MiB by default), not a limit on total memory.
+
+ACT, SmolVLA and pi0 already have a single module. They load the policy to compute the test actions before moving its weights to disk for compilation. GR00T N1.7 does that one part at a time. For GR00T and pi0.5, the script joins the parts and runs the denoising steps in a TensorRT loop. pi0.5 maps its weights from the checkpoint and needs about 19 GB of free disk for export.
+
+This script needs Torch-TensorRT's `low_memory` block ([pytorch/TensorRT#5005](https://github.com/pytorch/TensorRT/pull/5005)), TensorRT loops ([pytorch/TensorRT#5133](https://github.com/pytorch/TensorRT/pull/5133)) and one engine per ExecuTorch delegate ([pytorch/TensorRT#5170](https://github.com/pytorch/TensorRT/pull/5170)). Torch-TensorRT's main has all three, but it needs a nightly build of PyTorch 2.17, which this branch's `torch<2.17` does not allow yet. No release has all three.
 
 ## Run
 

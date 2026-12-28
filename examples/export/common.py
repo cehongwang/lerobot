@@ -372,9 +372,14 @@ def dataset_frame(args: argparse.Namespace, config: PreTrainedConfig) -> tuple[s
     The folder takes the robot's cameras, so its config names them, not the checkpoint's placeholders.
     """
     metadata = LeRobotDatasetMetadata(args.dataset, root=args.dataset_root)
-    frame = frame_from_dataset(metadata.features)
+    # NVIDIA's LIBERO dataset calls the last axis "rgb". Both the frame and the folder need its layout.
+    dataset_features = dict(metadata.features)
+    for name, feature in dataset_features.items():
+        if feature["dtype"] in ("image", "video") and feature["names"][2] == "rgb":
+            dataset_features[name] = {**feature, "names": [*feature["names"][:2], "channels"]}
+    frame = frame_from_dataset(dataset_features)
     folder_config = copy(config)
-    features = dataset_to_policy_features(metadata.features)
+    features = dataset_to_policy_features(dataset_features)
     folder_config.input_features = {name: features[name] for name in frame}
     return dataset_task(metadata, args.task), frame, folder_config
 

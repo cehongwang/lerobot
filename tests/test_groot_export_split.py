@@ -509,6 +509,23 @@ def test_diffusion_parts_export_to_onnx_and_run_as_chain(recipe, monkeypatch, tm
     np.testing.assert_allclose(actual, exporter.expected_actions, rtol=1e-5, atol=1e-5)
 
 
+@pytest.mark.parametrize("steps", [[], ["step_0", "step_1"]])
+def test_groot_folder_only_replays_timesteps_for_separate_step_programs(recipe, monkeypatch, tmp_path, steps):
+    from unittest.mock import MagicMock
+
+    exporter = MagicMock()
+    exporter.args.output_dir = tmp_path
+    exporter.timesteps = [0, 333, 666]
+    monkeypatch.setattr(recipe, "save_embedding_table", MagicMock())
+    write = MagicMock()
+    monkeypatch.setattr(recipe, "write_folder", write)
+    names = ["vision", *steps, "actions"] if steps else ["policy"]
+    recipe.Exporter.write(exporter, {name: {} for name in names})
+    write.assert_called_once()
+    assert write.call_args.kwargs["steps"] == steps
+    assert write.call_args.kwargs["timesteps"] == (exporter.timesteps if steps else [])
+
+
 def test_part_loader_preserves_precision_without_changing_policy_config(recipe, monkeypatch):
     calls = []
     exporter = recipe.Exporter.__new__(recipe.Exporter)
