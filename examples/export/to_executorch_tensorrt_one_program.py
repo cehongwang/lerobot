@@ -147,9 +147,9 @@ def policy_part(exporter, low_mem) -> Part:
     parts = {}
     for part in exporter.parts():
         if low_mem is not None:
-            # Offload each finished part before the recipe loads the next. GR00T shares its prompt buffers
-            # with later parts, so leave the originals on the GPU when mapping this part's CPU copy.
-            low_mem.map_weights(part.module.cpu())
+            # GR00T shares prompt buffers with later parts, so leave the originals on the GPU.
+            # For whole policies the mapper can copy one tensor at a time.
+            low_mem.map_weights(part.module if part.name == "model" else part.module.cpu())
         parts[part.name] = part
     if "model" in parts:
         return parts["model"]
