@@ -83,6 +83,15 @@ class ExecuTorchTensorRTConfig(ExecuTorchConfig):
     keeps TensorRT's own, 3. A lower level builds faster and with less memory, and its engines may run slower:
     on a Jetson Orin Nano, evo1's largest engine ran out of memory at the default level and built at 0."""
 
+    max_partition_size_mib: int | None = None
+    """Map traced weights from disk and let Torch-TensorRT split each program into engines targeting this
+    many MiB of weights each. This is not a limit on total memory. None keeps the recipe's usual partitions."""
+
+    def __post_init__(self) -> None:
+        """Refuse an invalid target before loading the policy."""
+        if self.max_partition_size_mib is not None and self.max_partition_size_mib <= 0:
+            raise ValueError("--backend.max_partition_size_mib must be positive.")
+
     @contextlib.contextmanager
     def quantized(
         self, module: nn.Module, samples: Sequence[tuple[Tensor, ...]], mode: str
@@ -152,13 +161,39 @@ class ExecuTorchTensorRTConfig(ExecuTorchConfig):
         }
         if self.optimization_level is not None:
             options["optimization_level"] = self.optimization_level
+        if self.max_partition_size_mib is not None:
+            from torch_tensorrt.dynamo import low_memory
+
+            memory = low_memory(max_partition_size=self.max_partition_size_mib * 1024**2)
+            options.update(memory.compile_settings)
+            # A recipe such as G05 already requests resource partitioning.
+            compile_options = dict(compile_options or {})
+            for name, value in memory.compile_settings.items():
+                if compile_options.pop(name, value) != value:
+                    raise ValueError(
+                        f"The compile option {name} of {path.stem} conflicts with the partition budget."
+                    )
         for name in compile_options or {}:
             if not torch_tensorrt_has_setting(name):
                 raise ValueError(
                     f"Torch-TensorRT {torch_tensorrt.__version__} has no setting {name}, which the compile "
                     f"options of {path.stem} set, and it would ignore it without a word."
                 )
-        args, _ = program.example_inputs
+        args, kwargs = program.example_inputs
+        if self.max_partition_size_mib is not None and program.state_dict:
+            from torch.export.passes import move_to_device_pass
+
+            # Decompositions run the graph with fake tensors. Its inputs and buffers must be on the same
+            # device as the mapped parameters. The compiled program still takes the original CUDA inputs.
+            # Moving an expanded scalar directly would allocate the entire weight it stands for.
+            program.example_inputs = (
+                tuple(
+                    x.reshape(-1)[0].cpu().expand(x.shape) if x.numel() and not any(x.stride()) else x
+                    for x in args
+                ),
+                kwargs,
+            )
+            program = move_to_device_pass(program, "cpu")
         # compile_and_save writes each engine to a file in the temporary directory as soon as it is built, and
         # streams the files into the program, so no engine is held in memory while it is saved.
         compile_and_save(

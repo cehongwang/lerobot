@@ -35,6 +35,7 @@ class Evo1ExportRecipe(ActionChunkRecipe):
     # value halfway between two. On evo1_libero, one rounding step in those images moved eager PyTorch's
     # actions by up to 9.7e-4.
     float32_tolerance = 1e-3
+    repeated_modules = ("model.action_head",)
 
     def __init__(
         self,

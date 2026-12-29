@@ -678,6 +678,9 @@ class ActionChunkRecipe(ExportRecipe):
     """
 
     exact: bool = True
+    # Policy modules run once per token or denoising step. When the graph is split, keep one copy of
+    # their weights in the bundle instead of building those weights into every engine that reads them.
+    repeated_modules: ClassVar[tuple[str, ...]] = ()
 
     def __init__(
         self,
@@ -714,7 +717,28 @@ class ActionChunkRecipe(ExportRecipe):
             self._steps,
             self._held_noise,
         )
-        yield from self.chain_parts({"model": module}, [ProgramRun("model", self.input_names, [ACTION])])
+        yield from self._action_program(module)
+
+    @property
+    def _automatic_partitions(self) -> bool:
+        from .backends.executorch_tensorrt import ExecuTorchTensorRTConfig
+
+        backend = self.cfg.backend
+        return isinstance(backend, ExecuTorchTensorRTConfig) and backend.max_partition_size_mib is not None
+
+    def _action_program(self, module: nn.Module) -> Iterator[Part]:
+        for part in self.chain_parts({"model": module}, [ProgramRun("model", self.input_names, [ACTION])]):
+            if (
+                self.repeated_modules
+                and self._automatic_partitions
+                and self.cfg.quantize is None
+                and not self.cfg.weights_as_inputs
+            ):
+                repeated = {self.policy.get_submodule(name) for name in self.repeated_modules}
+                part.input_weight_modules = tuple(
+                    name for name, child in module.named_modules() if child in repeated
+                )
+            yield part
 
     def plan(self) -> RunPlan:
         """The runs and constants `parts` gave `chain_parts`."""
@@ -723,6 +747,17 @@ class ActionChunkRecipe(ExportRecipe):
     def test_case(self) -> TestCase:
         """The random frame and noise, and the actions PyTorch computes for them as `lerobot-rollout` does."""
         return self._case
+
+    def partitionable_chain(self, modules: dict[str, nn.Module], runs: list[ProgramRun]) -> Iterator[Part]:
+        """A chain split only to save build memory, whose modules each run once per chunk.
+
+        When TensorRT chooses the engine boundaries, trace through the whole chain. Keep the wrappers that
+        leave unused weights out of the trace, and the same checks against the policy on both frames.
+        """
+        if self._automatic_partitions:
+            yield from self._action_program(_ActionChain(modules, runs, self.input_names))
+        else:
+            yield from self.chain_parts(modules, runs)
 
     def chain_parts(
         self,
@@ -1256,6 +1291,21 @@ class _ActionChunk(nn.Module):
         noise = inputs[-1][None] if len(inputs) > len(frame) else self.noise
         actions = self.predict_chunk(self.policy, self.batch(*frame), noise)
         return self.postprocessor(actions[:, : self.execution_steps])[0].float()
+
+
+class _ActionChain(nn.Module):
+    """Run all parts of one action chunk inside a single trace."""
+
+    def __init__(self, modules: dict[str, nn.Module], runs: list[ProgramRun], inputs: list[str]) -> None:
+        super().__init__()
+        self.parts = nn.ModuleDict(modules)
+        self.runs = runs
+        self.inputs = inputs
+
+    def forward(self, *inputs: Tensor) -> Tensor:
+        values = dict(zip(self.inputs, inputs, strict=True))
+        run_chain(dict(self.parts.items()), self.runs, values)
+        return values[ACTION]
 
 
 def run_chain(

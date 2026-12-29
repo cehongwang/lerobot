@@ -30,8 +30,10 @@ pytest.importorskip("transformers")
 
 from lerobot.bundle.manifest import Bundle  # noqa: E402
 from lerobot.configs import PreTrainedConfig  # noqa: E402
+from lerobot.export import ExecuTorchTensorRTConfig  # noqa: E402
+from lerobot.export.worker import _load_traced, _save_traced, _weights_as_inputs  # noqa: E402
 from lerobot.policies import make_pre_post_processors  # noqa: E402
-from lerobot.policies.factory import get_policy_class  # noqa: E402
+from lerobot.policies.factory import get_export_recipe_class, get_policy_class  # noqa: E402
 from lerobot.utils.import_utils import is_package_available  # noqa: E402
 from tests.export import (  # noqa: E402
     tiny_groot,
@@ -41,6 +43,7 @@ from tests.export import (  # noqa: E402
     tiny_smolvla,
     tiny_vla_jepa,
 )
+from tests.export.recipe_config import export_config  # noqa: E402
 from tests.export.torch_backend import export_in_this_process, play_beside_policy  # noqa: E402
 
 TASK = "pick up the cube"
@@ -259,6 +262,31 @@ CHAINS = {
     "vla_jepa": VLA_JEPA,
     "vla_jepa_relative": replace(VLA_JEPA, save=save_vla_jepa(relative_actions=True)),
 }
+
+
+@DIFFUSERS
+@pytest.mark.parametrize("chain", [LAWAM, VLA_JEPA], ids=["lawam", "vla_jepa"])
+def test_tensor_rt_can_partition_the_whole_action_chunk(chain, tmp_path, monkeypatch):
+    checkpoint = chain.save(tmp_path, monkeypatch)
+    policy = PreTrainedConfig.from_pretrained(checkpoint)
+    policy.pretrained_path = checkpoint
+    cfg = export_config(TASK, policy=policy, weights_as_inputs=False)
+    cfg.tolerance = 1e-6
+    cfg.backend = ExecuTorchTensorRTConfig(max_partition_size_mib=256, tf32=False)
+    monkeypatch.setattr(cfg.backend, "device", "cpu")
+    recipe = get_export_recipe_class(policy).load(cfg)
+    [part] = recipe.parts()
+    assert part.name == "model" and part.inputs == recipe.input_names
+    with torch.no_grad():
+        expected = part.module(*part.example_inputs)
+        assert part.input_weight_modules
+        part, weights = _weights_as_inputs(part, "cuda")
+        assert weights
+        trace = torch.export.export(part.module, part.example_inputs, strict=False).run_decompositions({})
+        path = tmp_path / "chunk.pt2"
+        _save_traced(trace, path, cfg.backend)
+        actual = _load_traced(path).module()(*part.example_inputs)
+    torch.testing.assert_close(actual, expected)
 
 
 @pytest.fixture(

@@ -111,6 +111,29 @@ def make_recipe(request: pytest.FixtureRequest, name: str, **kwargs) -> ActionCh
     return importlib.import_module(recipe.module).make_recipe(*fixtures, **recipe.options, **kwargs)
 
 
+@pytest.mark.parametrize("name", ["xvla", "nat_vla", "evo1"])
+def test_partitioned_program_shares_repeated_weights(request, name, tmp_path):
+    from lerobot.export import ExecuTorchTensorRTConfig
+    from lerobot.export.worker import _load_traced, _save_traced, _weights_as_inputs
+
+    recipe = make_recipe(request, name)
+    recipe.cfg.backend = ExecuTorchTensorRTConfig(max_partition_size_mib=256)
+    recipe.cfg.weights_as_inputs = False
+    [part] = recipe.parts()
+    assert part.input_weight_modules
+    with torch.no_grad():
+        expected = part.module(*part.example_inputs)
+        wrapped, weights = _weights_as_inputs(part, "cuda")
+        assert weights
+        program = torch.export.export(
+            wrapped.module, wrapped.example_inputs, strict=False
+        ).run_decompositions({})
+        path = tmp_path / "model.pt2"
+        _save_traced(program, path, recipe.cfg.backend)
+        actual = _load_traced(path).module()(*wrapped.example_inputs)
+    torch.testing.assert_close(actual, expected)
+
+
 @pytest.mark.parametrize(
     ("name", "device"),
     [

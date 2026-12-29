@@ -31,6 +31,7 @@ class XVLAExportRecipe(ActionChunkRecipe):
 
     # A float32 rounding step of a position is larger in units of that size.
     float32_tolerance = 1e-4
+    repeated_modules = ("model.transformer",)
 
     def _action_scale(self, width: int) -> np.ndarray:
         scale, space = super()._action_scale(width), self.policy.model.action_space

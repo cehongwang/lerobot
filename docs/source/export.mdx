@@ -323,6 +323,28 @@ The Jetson Orin Nano has 8 GB of memory, shared by the CPU and the GPU. These po
 | EVO1, LaWAM                                                                                          | `--backend.optimization_level=0`, which makes the bundle slower. LaWAM and a stage 1 EVO1 also need the PyTorch fix of [the table above](#supported-policies-and-backends) |
 | NAT VLA                                                                                              | A memory limit, so that a part of the export moves to swap: start it with `systemd-run --scope -p MemoryMax=4G -p MemorySwapMax=8G`                                        |
 
+### Reduce build memory with smaller engines
+
+With a Torch-TensorRT build that provides `torch_tensorrt.dynamo.low_memory`, try a weight target per engine before lowering the optimization level:
+
+```bash
+lerobot-export \
+    --policy.path=lerobot/xvla-widowx \
+    --policy.dtype=bfloat16 \
+    --task="pick up the cube" \
+    --backend.type=executorch_tensorrt \
+    --backend.max_partition_size_mib=512 \
+    --output_dir=outputs/export/xvla
+```
+
+The compiler reads weights from a temporary file and chooses where to split the graph. LaWAM and VLA-JEPA then trace one action chunk instead of compiling separate programs for groups of six language layers. X-VLA, NAT VLA and EVO1 use the same option on their usual action program. Keep NAT VLA in float32 so it picks the same action tokens. Without this option the recipes keep their usual program boundaries.
+
+Each token or denoising step reads the same weights. Building those weights into several engines can make the bundle too large to run. For these five policies, the unquantized export stores those weights once in the bundle and passes them to the program as inputs. You do not need `--weights_as_inputs`, which passes **all** the weights as inputs.
+
+The target is in MiB of weights, not a limit on the board's memory. Smaller engines can reduce build memory at the cost of more calls per chunk. Loading the policy, computing its reference actions, tracing it and running the bundle must still fit. The export checks the bundle against the policy as usual.
+
+On Jetson AGX Thor with TensorRT 11.4, `zuoxingdong/evo1_libero` failed that check in mixed precision. It passed with `--policy.dtype=float32 --policy.use_amp=false --backend.tf32=false --backend.max_partition_size_mib=384`. This uses more memory for the weights and has not been verified on Orin Nano.
+
 ### 1. Prepare the board
 
 - Use JetPack 7, NVIDIA's software for Jetson boards. It brings CUDA 13.
