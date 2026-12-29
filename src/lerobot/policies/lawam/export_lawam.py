@@ -85,6 +85,8 @@ PROMPT = ("attention_mask", "state_mask", "action_hz", "embodiment_id")
 class LaWAMExportRecipe(ActionChunkRecipe):
     """LaWAM as a chain of small programs: see this module's documentation."""
 
+    repeated_modules = (f"{BACKEND}.flow",)
+
     @classmethod
     def load(cls, cfg: ExportConfig) -> LaWAMExportRecipe:
         """The recipe, on the policy that `inference_policy` loads."""
@@ -152,7 +154,7 @@ class LaWAMExportRecipe(ActionChunkRecipe):
             ProgramRun("actions", inputs, [ACTION]),
         ]
         modules = {"embed": embed, **layers, "image_features": LaWAMImageFeatures(policy), "actions": actions}
-        yield from self.chain_parts(modules, runs)
+        yield from self.partitionable_chain(modules, runs)
 
     def _prompt(self, preprocessor: PolicyProcessorPipeline) -> tuple[dict[str, Tensor], FixedImageGrid]:
         """What is the same for every frame: the batch's `PROMPT`, the prompt's embeddings with the queries at their

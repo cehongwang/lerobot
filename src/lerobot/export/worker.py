@@ -55,7 +55,7 @@ from lerobot.utils.import_utils import register_third_party_plugins
 from lerobot.utils.robot_utils import MOTOR_CHANNEL_SUFFIXES
 from lerobot.utils.utils import init_logging
 
-from . import backends  # noqa: F401
+from .backends.executorch_tensorrt import ExecuTorchTensorRTConfig
 from .bundle import check_runs, write_bundle
 from .configs import ExportBackendConfig, ExportConfig
 from .program_check import PROGRAM_FLOOR_FACTOR, ProgramCheck, reduced_bfloat16_reductions
@@ -196,7 +196,7 @@ def _trace(cfg: ExportConfig, request: dict[str, Any]) -> dict[str, Any]:
             program.example_inputs = _without_weight_values(
                 program.example_inputs, len(weight_inputs[part.name])
             )
-        torch.export.save(program, traced / f"{part.name}.pt2")
+        _save_traced(program, traced / f"{part.name}.pt2", cfg.backend)
         if part.check is not None:
             part.check.save(traced / f"{part.name}.check.safetensors")
             checks.append(part.name)
@@ -482,6 +482,28 @@ def compile_step(request: dict[str, Any]) -> dict[str, Any]:
     return {"data": None if data is None else data.name}
 
 
+def _save_traced(program: torch.export.ExportedProgram, path: Path, backend: ExportBackendConfig) -> None:
+    """Save a trace without staging a second copy of all its parameters in host memory on a small GPU."""
+    if isinstance(backend, ExecuTorchTensorRTConfig) and backend.max_partition_size_mib is not None:
+        # torch.export.save buffers the entire state dict. torch.save to a path writes one storage at a time
+        # and preserves tied weights. Include buffers: _WeightsAsInputs registers the remaining weights as
+        # buffers, which can still be several GiB.
+        weights = dict(program.state_dict)
+        if weights:
+            torch.save(weights, path.with_suffix(".weights"))
+            try:
+                for name, weight in weights.items():
+                    placeholder = weight.to("meta")
+                    if isinstance(weight, nn.Parameter):
+                        placeholder = nn.Parameter(placeholder, requires_grad=weight.requires_grad)
+                    program.state_dict[name] = placeholder
+                torch.export.save(program, path)
+            finally:
+                program.state_dict.update(weights)
+            return
+    torch.export.save(program, path)
+
+
 def _load_traced(path: Path) -> torch.export.ExportedProgram:
     """Load the program the trace step saved at `path`, and remove its file.
 
@@ -490,6 +512,11 @@ def _load_traced(path: Path) -> torch.export.ExportedProgram:
     """
     program = torch.export.load(path)  # nosec B614
     path.unlink()
+    weights = path.with_suffix(".weights")
+    if weights.exists():
+        # The mapping keeps the file alive until the last engine using each weight has been built.
+        program.state_dict.update(torch.load(weights, weights_only=True, mmap=True, map_location="cpu"))
+        weights.unlink()
     return program
 
 

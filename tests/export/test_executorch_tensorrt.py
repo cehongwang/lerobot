@@ -80,9 +80,12 @@ def run_without_torch(program, data, x, tmp_path):
 
 
 @needs_executorch_tensorrt
-def test_an_operator_tensorrt_rejects_runs_on_the_gpu(tmp_path):
+@pytest.mark.parametrize("budget", [None, 1])
+def test_an_operator_tensorrt_rejects_runs_on_the_gpu(tmp_path, budget):
     from executorch.exir._serialize._program import deserialize_pte_binary
     from executorch.exir.schema import DeviceType
+
+    from lerobot.export.worker import _load_traced, _save_traced
 
     model = ErfinvModel().cuda().eval()
     x = torch.randn(8, 64, device="cuda")
@@ -90,7 +93,9 @@ def test_an_operator_tensorrt_rejects_runs_on_the_gpu(tmp_path):
         program = torch.export.export(model, (x,))
         expected = model(x).cpu().numpy()
 
-    data = ExecuTorchTensorRTConfig().compile(program, tmp_path / "model.pte")
+    backend = ExecuTorchTensorRTConfig(max_partition_size_mib=budget)
+    _save_traced(program, tmp_path / "model.pt2", backend)
+    data = backend.compile(_load_traced(tmp_path / "model.pt2"), tmp_path / "model.pte")
 
     (plan,) = deserialize_pte_binary((tmp_path / "model.pte").read_bytes()).program.execution_plan
     assert {delegate.id for delegate in plan.delegates} == {"TensorRTBackend", "CudaBackend"}
@@ -129,6 +134,54 @@ def use_fake_tensorrt(monkeypatch, compile, save=None, settings=()):
 
 def linear_program():
     return torch.export.export(nn.Linear(2, 2), (torch.randn(1, 2),))
+
+
+def test_low_memory_compilation_keeps_the_default_optimization_level(monkeypatch, tmp_path):
+    seen = {}
+    use_fake_tensorrt(
+        monkeypatch,
+        lambda program, inputs, **options: seen.update(options),
+        settings=("enable_resource_partitioning",),
+    )
+    monkeypatch.setattr(
+        sys.modules["torch_tensorrt.dynamo"],
+        "low_memory",
+        lambda **options: types.SimpleNamespace(
+            compile_settings={"enable_resource_partitioning": True, **options}
+        ),
+        raising=False,
+    )
+    config = ExecuTorchTensorRTConfig(max_partition_size_mib=256)
+    config.compile(linear_program(), tmp_path / "model.pte", {"enable_resource_partitioning": True})
+    assert seen["max_partition_size"] == 256 * 1024**2
+    assert seen["enable_resource_partitioning"] and seen["release_weights_after_build"]
+    assert "optimization_level" not in seen
+    with pytest.raises(ValueError, match="enable_resource_partitioning"):
+        config.compile(linear_program(), tmp_path / "model.pte", {"enable_resource_partitioning": False})
+
+
+@pytest.mark.parametrize("budget", [0, -1])
+def test_partition_budget_must_be_positive(budget):
+    with pytest.raises(ValueError, match="max_partition_size_mib"):
+        ExecuTorchTensorRTConfig(max_partition_size_mib=budget)
+
+
+def test_low_memory_trace_passes_weights_by_file_without_changing_the_policy(tmp_path):
+    from lerobot.export.worker import _load_traced, _save_traced
+
+    model = nn.Sequential(nn.Linear(128, 128), nn.Linear(128, 128))
+    model[1].weight = model[0].weight
+    x = torch.randn(2, 128)
+    expected = model(x)
+    program = torch.export.export(model, (x,)).run_decompositions({})
+    path = tmp_path / "model.pt2"
+    _save_traced(program, path, ExecuTorchTensorRTConfig(max_partition_size_mib=256))
+    assert all(t.is_meta for t in torch.export.load(path).state_dict.values())
+    torch.testing.assert_close(model(x), expected)
+    restored = _load_traced(path)
+    assert not list(tmp_path.iterdir())
+    assert restored.state_dict["0.weight"] is restored.state_dict["1.weight"]
+    torch.testing.assert_close(restored.module()(x), expected)
 
 
 def test_torch_tensorrt_gets_the_settings_an_executorch_program_needs(monkeypatch, tmp_path):

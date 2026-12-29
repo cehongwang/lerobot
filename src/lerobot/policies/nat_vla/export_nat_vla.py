@@ -62,6 +62,7 @@ if TYPE_CHECKING:
 class NATVLAExportRecipe(ActionChunkRecipe):
     """[`ActionChunkRecipe`] with NAT VLA's tokenizer step made traceable and its tokens generated in a fixed loop."""
 
+    repeated_modules = ("vlm.model.language_model", "vlm.lm_head")
     _grid: _ImageGrid | None = None
 
     def execution_steps(self) -> int:

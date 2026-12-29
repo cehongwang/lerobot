@@ -70,6 +70,8 @@ LANGUAGE_LAYERS_PER_PART = 6
 class VLAJEPAExportRecipe(ActionChunkRecipe):
     """VLA-JEPA as a chain of small programs: see this module's documentation."""
 
+    repeated_modules = ("model.action_model",)
+
     def program_preprocessor(self) -> PolicyProcessorPipeline:
         """The saved preprocessor with VLA-JEPA's Qwen inputs made in a last step, in [`FixedPromptStep`]."""
         step = _QwenInputsStep(cast(VLAJEPAPolicy, self.policy))
@@ -102,7 +104,7 @@ class VLAJEPAExportRecipe(ActionChunkRecipe):
             inputs = ["hidden", *(deepstack_names if part.layers.start < len(deepstack_names) else [])]
             runs.append(ProgramRun(name, inputs, ["hidden"]))
         runs.append(ProgramRun("actions", ["hidden", NOISE, *state_names, *robot_state], [ACTION]))
-        yield from self.chain_parts({"embed": embed, **layers, "actions": actions}, runs)
+        yield from self.partitionable_chain({"embed": embed, **layers, "actions": actions}, runs)
 
     def _prompt(self, preprocessor: PolicyProcessorPipeline) -> tuple[dict[str, Tensor], FixedImageGrid]:
         """What is the same for every frame: the prompt's embeddings, its attention mask, its rope positions, where its
